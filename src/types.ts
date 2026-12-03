@@ -63,6 +63,8 @@ export interface StudentSubmission {
   maxScore: number;
   percentage: number;
   hasAnswerKeys: boolean;
+  correctCount: number;
+  gradedCount: number;
   answeredCount: number;
   totalQuestions: number;
   timeSpentSeconds: number;

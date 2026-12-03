@@ -9,7 +9,48 @@ export interface FetchedGoogleFormData {
   identityFields: GoogleFormIdentityFields;
   questions: Question[];
   imageCount?: number;
+  inlinedImageCount?: number;
   warnings?: string[];
+}
+
+export interface GoogleSheetCheckResult {
+  checked: boolean;
+  accessible: boolean;
+  alreadySubmitted: boolean;
+  rowCount: number;
+  nisColumnDetected?: boolean;
+  message: string;
+}
+
+export function extractGoogleSheetId(rawUrl?: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.hostname.toLowerCase() !== 'docs.google.com') return null;
+    const match = parsed.pathname.match(/^\/spreadsheets\/d\/([a-zA-Z0-9_-]{20,120})(?:\/|$)/);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeDriveImageUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'https:') return rawUrl.trim();
+    if (u.hostname.toLowerCase() === 'drive.google.com') {
+      const fileMatch = u.pathname.match(/^\/file\/d\/([a-zA-Z0-9_-]{10,120})(?:\/|$)/);
+      const idParam = u.searchParams.get('id');
+      const fileId = fileMatch?.[1] || (idParam && /^[a-zA-Z0-9_-]{10,120}$/.test(idParam) ? idParam : '');
+      if (fileId) {
+        return `https://drive.google.com/thumbnail?id=${fileId}&sz=w1000`;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return rawUrl.trim();
 }
 
 export function getDisplayImageUrl(rawUrl?: string): string | undefined {
@@ -21,7 +62,8 @@ export function getDisplayImageUrl(rawUrl?: string): string | undefined {
   }
 
   try {
-    const parsed = new URL(trimmed);
+    const normalized = normalizeDriveImageUrl(trimmed);
+    const parsed = new URL(normalized);
     if (parsed.protocol !== 'https:') return undefined;
     const host = parsed.hostname.toLowerCase();
     const isGoogleImageHost =
@@ -30,9 +72,9 @@ export function getDisplayImageUrl(rawUrl?: string): string | undefined {
       /^lh\d+(?:-[a-z0-9]+)?\.googleusercontent\.com$/.test(host);
 
     if (isGoogleImageHost) {
-      return `/api/google-form/image?url=${encodeURIComponent(trimmed)}`;
+      return `/api/google-form/image?url=${encodeURIComponent(normalized)}`;
     }
-    return trimmed;
+    return normalized;
   } catch {
     return undefined;
   }
@@ -60,6 +102,41 @@ export async function fetchQuestionsFromGoogleForm(url: string): Promise<Fetched
     throw new Error(data.error || 'Gagal mengambil soal dari Google Form.');
   }
   return data as FetchedGoogleFormData;
+}
+
+export async function inlineQuestionImage(url: string): Promise<string> {
+  const resp = await fetch('/api/google-form/inline-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || typeof data.dataUri !== 'string') {
+    throw new Error(data.error || 'Gagal menyematkan gambar.');
+  }
+  return data.dataUri;
+}
+
+export async function checkStudentSubmissionInGoogleSheet(
+  sheetUrl: string,
+  nis?: string
+): Promise<GoogleSheetCheckResult> {
+  const resp = await fetch('/api/google-sheet/check-submission', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sheetUrl, nis: nis || '' }),
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  return {
+    checked: Boolean(data.checked),
+    accessible: Boolean(data.accessible),
+    alreadySubmitted: Boolean(data.alreadySubmitted),
+    rowCount: typeof data.rowCount === 'number' ? data.rowCount : 0,
+    nisColumnDetected: Boolean(data.nisColumnDetected),
+    message: typeof data.message === 'string' ? data.message : 'Status Google Sheets tidak diketahui.',
+  };
 }
 
 export async function submitAnswersToGoogleForm(

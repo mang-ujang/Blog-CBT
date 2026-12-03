@@ -1,4 +1,5 @@
 import { Exam } from '../types';
+import { extractGoogleSheetId, normalizeDriveImageUrl } from './googleFormApi';
 
 export type BloggerScriptMode = 'cbt-native' | 'google-form';
 
@@ -28,7 +29,13 @@ export function generateBloggerHTMLSnippet(
   const safeSubject = escapeHtml(exam.subject);
   const safeClass = escapeHtml(exam.className);
   const maxViolations = Math.min(3, Math.max(1, exam.antiCheat.maxTabSwitches || 3));
-  const serializedQuestions = serializeForScript(exam.questions);
+  const googleSheetId = extractGoogleSheetId(exam.googleSheetUrl || '') || '';
+  const passingScore = Math.min(100, Math.max(0, Number(exam.passingScore) || 75));
+  const preparedQuestions = exam.questions.map(q => ({
+    ...q,
+    imageUrl: q.imageUrl ? normalizeDriveImageUrl(q.imageUrl) : undefined
+  }));
+  const serializedQuestions = serializeForScript(preparedQuestions);
 
   const sharedHeadStyles = `  /* ======================================================= */
   /* CSS PENGHILANG HEADER & SIDEBAR BLOGGER (PC & MOBILE) */
@@ -169,6 +176,7 @@ export function generateBloggerHTMLSnippet(
   }
 
   #cbt-login-screen button:hover { background: #1d4ed8; }
+  #cbt-login-screen button:disabled { opacity: 0.65; cursor: wait; }
 
   .cbt-error-box {
     display: none;
@@ -180,6 +188,20 @@ export function generateBloggerHTMLSnippet(
     font-size: 0.85rem;
     margin-bottom: 12px;
     text-align: left;
+    line-height: 1.45;
+  }
+
+  .cbt-notice-box {
+    display: none;
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    color: #6ee7b7;
+    padding: 12px;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    margin-bottom: 12px;
+    text-align: left;
+    line-height: 1.45;
   }
 
   .violation-banner {
@@ -259,6 +281,97 @@ export function generateBloggerHTMLSnippet(
     margin-top: 6px;
   }`;
 
+  const sharedSheetCheckScript = `  function normalizeNisVal(val) {
+    return String(val === null || val === undefined ? '' : val).trim().toLowerCase().replace(/\\s+/g, '');
+  }
+
+  function stripLeadingZeros(val) {
+    let s = val;
+    while (s.length > 1 && s.charAt(0) === '0') {
+      s = s.slice(1);
+    }
+    return s;
+  }
+
+  function isAllDigits(val) {
+    if (!val) return false;
+    for (let i = 0; i < val.length; i++) {
+      const code = val.charCodeAt(i);
+      if (code < 48 || code > 57) return false;
+    }
+    return true;
+  }
+
+  function isNisMatch(cellText, targetNis) {
+    const a = normalizeNisVal(cellText);
+    const b = normalizeNisVal(targetNis);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (isAllDigits(a) && isAllDigits(b) && stripLeadingZeros(a) === stripLeadingZeros(b)) return true;
+    return false;
+  }
+
+  async function checkSheetAlreadySubmitted(nis) {
+    if (!CBT_CONFIG.googleSheetId) return false;
+    try {
+      const url = 'https://docs.google.com/spreadsheets/d/' + encodeURIComponent(CBT_CONFIG.googleSheetId) + '/gviz/tq?tqx=out:json&_t=' + Date.now();
+      const resp = await fetch(url, { method: 'GET', cache: 'no-store' });
+      if (!resp.ok) return false;
+      const text = await resp.text();
+      const firstBrace = text.indexOf('{');
+      const lastBrace = text.lastIndexOf('}');
+      if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return false;
+      const json = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+      if (!json || !json.table || !Array.isArray(json.table.rows)) return false;
+
+      const cols = Array.isArray(json.table.cols) ? json.table.cols : [];
+      const nisColIndices = [];
+      for (let c = 0; c < cols.length; c++) {
+        const label = String((cols[c] && cols[c].label) || '').toLowerCase();
+        if (
+          label.indexOf('nis') !== -1 ||
+          label.indexOf('nomor induk') !== -1 ||
+          label.indexOf('no induk') !== -1 ||
+          label.indexOf('no. induk') !== -1 ||
+          label.indexOf('no absen') !== -1 ||
+          label.indexOf('no peserta') !== -1 ||
+          label.indexOf('id siswa') !== -1
+        ) {
+          nisColIndices.push(c);
+        }
+      }
+
+      const rows = json.table.rows;
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        if (!row || !Array.isArray(row.c)) continue;
+        const cells = row.c;
+        if (nisColIndices.length > 0) {
+          for (let k = 0; k < nisColIndices.length; k++) {
+            const cell = cells[nisColIndices[k]];
+            if (!cell) continue;
+            if (isNisMatch(cell.f, nis) || isNisMatch(cell.v, nis)) return true;
+          }
+        } else {
+          for (let j = 0; j < cells.length; j++) {
+            const colMeta = cols[j] || {};
+            const colType = String(colMeta.type || '').toLowerCase();
+            const colLabel = String(colMeta.label || '').toLowerCase();
+            if (colType === 'datetime' || colLabel.indexOf('timestamp') !== -1 || colLabel.indexOf('waktu') !== -1 || colLabel.indexOf('score') !== -1 || colLabel.indexOf('skor') !== -1 || colLabel.indexOf('nilai') !== -1) {
+              continue;
+            }
+            const cell = cells[j];
+            if (!cell) continue;
+            if (isNisMatch(cell.f, nis) || isNisMatch(cell.v, nis)) return true;
+          }
+        }
+      }
+      return false;
+    } catch (e) {
+      return false;
+    }
+  }`;
+
   if (mode === 'google-form') {
     return `<!-- ======================================================= -->
 <!-- CBT MASTER - SCRIPT EMBED BLOGGER (GOOGLE FORM IFRAME)  -->
@@ -306,12 +419,6 @@ ${sharedHeadStyles}
     cursor: pointer;
   }
 
-  #cbt-exit-screen {
-    display: none;
-    padding: 50px 20px;
-    text-align: center;
-  }
-
   @media (max-width: 768px) {
     .cbt-shell { margin: 0; border-radius: 0; border: none; min-height: 100dvh; padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px)); }
     .cbt-header { padding: 12px 16px; }
@@ -341,26 +448,21 @@ ${sharedHeadStyles}
     <div id="cbt-login-screen">
       <h3 style="margin-top:0; color:#f8fafc;">PORTAL UJIAN SEKOLAH</h3>
       <p style="color:#94a3b8; font-size:0.9rem; margin-bottom:16px;">Masukkan Nama Lengkap, NIS, dan Token Ujian yang diberikan oleh Pengawas/Guru.</p>
+      <div id="cbt-login-notice" class="cbt-notice-box"></div>
       <div id="cbt-login-error" class="cbt-error-box"></div>
       <input type="text" id="student-name" placeholder="Nama Lengkap Siswa" required />
       <input type="text" id="student-id" placeholder="Nomor Induk Siswa (NIS)" required />
       <input type="text" id="exam-token-input" placeholder="MASUKKAN TOKEN" style="text-transform: uppercase; letter-spacing: 2px;" required />
-      <button type="button" onclick="startCbtExam()">MULAI UJIAN SEKARANG</button>
+      <button type="button" id="btn-start-exam" onclick="startCbtExam()">MULAI UJIAN SEKARANG</button>
     </div>
 
     <!-- Area Google Form -->
     <div id="cbt-exam-area">
       <iframe id="google-form-iframe" src="" allowfullscreen="true"></iframe>
       <div class="cbt-footer-bar">
-        <span style="font-size:0.85rem; color:#94a3b8;">Sudah menekan tombol Kirim pada form? Klik Keluar Ujian (1x submit).</span>
-        <button class="cbt-btn-exit" onclick="finishAndExit()">Selesai &amp; Keluar Ujian</button>
+        <span style="font-size:0.85rem; color:#94a3b8;">Sudah menekan tombol Kirim pada form? Tutup ujian untuk kembali ke login (1x submit).</span>
+        <button type="button" class="cbt-btn-exit" onclick="finishAndExit()">Tutup Ujian &amp; Kembali ke Login</button>
       </div>
-    </div>
-
-    <!-- Halaman Keluar Ujian -->
-    <div id="cbt-exit-screen">
-      <h2 style="color:#34d399; margin-bottom:8px;">Ujian Telah Ditutup</h2>
-      <p style="color:#94a3b8; font-size:0.95rem;">Terima kasih. Jawaban Anda telah direkam dan sesi ujian untuk NIS Anda telah dikunci (maksimal 1x pengerjaan).</p>
     </div>
   </div>
 </div>
@@ -381,8 +483,10 @@ ${sharedHeadStyles}
   const CBT_CONFIG = {
     examId: ${serializeForScript(exam.id)},
     token: ${serializeForScript(exam.token)},
+    durationMinutes: ${exam.durationMinutes},
     durationSeconds: ${exam.durationMinutes} * 60,
     googleFormUrl: ${serializeForScript(exam.googleFormUrl)},
+    googleSheetId: ${serializeForScript(googleSheetId)},
     allowFullscreen: ${exam.antiCheat.fullscreen},
     detectTabSwitch: ${exam.antiCheat.detectTabSwitch},
     maxViolations: ${maxViolations},
@@ -399,10 +503,24 @@ ${sharedHeadStyles}
   let antiCheatInitialized = false;
 
   function showLoginError(msg) {
+    const noticeEl = document.getElementById('cbt-login-notice');
+    if (noticeEl) noticeEl.style.display = 'none';
     const el = document.getElementById('cbt-login-error');
-    el.innerText = msg;
+    el.textContent = msg;
     el.style.display = 'block';
   }
+
+  function showLoginNotice(msg) {
+    const errEl = document.getElementById('cbt-login-error');
+    if (errEl) errEl.style.display = 'none';
+    const el = document.getElementById('cbt-login-notice');
+    if (el) {
+      el.textContent = msg;
+      el.style.display = 'block';
+    }
+  }
+
+${sharedSheetCheckScript}
 
   async function requestWakeLock() {
     if (CBT_CONFIG.keepAwake && 'wakeLock' in navigator) {
@@ -441,7 +559,8 @@ ${sharedHeadStyles}
     updateFullscreenUi();
   }
 
-  function startCbtExam() {
+  async function startCbtExam() {
+    const btn = document.getElementById('btn-start-exam');
     try {
       const name = document.getElementById('student-name').value.trim();
       const id = document.getElementById('student-id').value.trim();
@@ -456,15 +575,41 @@ ${sharedHeadStyles}
         return;
       }
 
-      const storageKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + id.toLowerCase();
+      const storageKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + normalizeNisVal(id);
       let alreadyDone = false;
       try { alreadyDone = localStorage.getItem(storageKey) === '1'; } catch (e) {}
       if (alreadyDone) {
-        showLoginError('NIS ' + id + ' sudah pernah mengerjakan ujian ini. Setiap siswa hanya dapat submit 1 kali.');
+        showLoginError('NIS ' + id + ' sudah pernah mengerjakan ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.');
         return;
       }
 
+      if (CBT_CONFIG.googleSheetId) {
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Memeriksa data Google Sheets...';
+        }
+        const inSheets = await checkSheetAlreadySubmitted(id);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'MULAI UJIAN SEKARANG';
+        }
+        if (inSheets) {
+          try { localStorage.setItem(storageKey, '1'); } catch (e) {}
+          showLoginError('NIS ' + id + ' sudah tercatat mengirimkan jawaban di Google Form / Google Sheets. Anda tidak dapat mengikuti ujian lebih dari 1 kali.');
+          return;
+        }
+      }
+
       currentStudentId = id;
+      remainingTime = CBT_CONFIG.durationSeconds;
+      violationCount = 0;
+      lastViolationAt = 0;
+      document.getElementById('time-remaining').textContent = String(CBT_CONFIG.durationMinutes).padStart(2, '0') + ':00';
+      document.getElementById('timer-display').style.color = '#f59e0b';
+      document.getElementById('violation-alert').style.display = 'none';
+      document.getElementById('cbt-login-error').style.display = 'none';
+      document.getElementById('cbt-login-notice').style.display = 'none';
+
       document.getElementById('cbt-login-screen').style.display = 'none';
       document.getElementById('cbt-exam-area').style.display = 'block';
       document.getElementById('google-form-iframe').src = CBT_CONFIG.googleFormUrl;
@@ -481,30 +626,56 @@ ${sharedHeadStyles}
       startTimer();
       initAntiCheat();
     } catch (err) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'MULAI UJIAN SEKARANG';
+      }
       showLoginError('Terjadi kendala saat memulai ujian. Muat ulang halaman lalu coba lagi.');
     }
   }
 
-  function finishAndExit() {
+  function closeExamToLogin(noticeMsg) {
     clearInterval(timerInterval);
+    timerInterval = null;
     document.getElementById('cbt-fs-overlay').style.display = 'none';
-    if (currentStudentId) {
-      localStorage.setItem('cbt_done_' + CBT_CONFIG.examId + '_' + currentStudentId.toLowerCase(), '1');
-    }
+    document.getElementById('violation-alert').style.display = 'none';
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(function(){});
     }
+    document.getElementById('google-form-iframe').src = '';
     document.getElementById('cbt-exam-area').style.display = 'none';
-    document.getElementById('cbt-exit-screen').style.display = 'block';
+    document.getElementById('cbt-login-screen').style.display = 'block';
+
+    currentStudentId = '';
+    remainingTime = CBT_CONFIG.durationSeconds;
+    violationCount = 0;
+    lastViolationAt = 0;
+    document.getElementById('time-remaining').textContent = String(CBT_CONFIG.durationMinutes).padStart(2, '0') + ':00';
+    document.getElementById('timer-display').style.color = '#f59e0b';
+    document.getElementById('student-name').value = '';
+    document.getElementById('student-id').value = '';
+    document.getElementById('exam-token-input').value = '';
+
+    showLoginNotice(noticeMsg || 'Ujian telah ditutup dan kembali ke halaman login. Setiap NIS hanya dapat mengikuti ujian 1 (satu) kali.');
+    const container = document.getElementById('cbt-container');
+    if (container) container.scrollTop = 0;
     updateFullscreenUi();
   }
 
+  function finishAndExit() {
+    if (currentStudentId) {
+      try { localStorage.setItem('cbt_done_' + CBT_CONFIG.examId + '_' + normalizeNisVal(currentStudentId), '1'); } catch (e) {}
+    }
+    closeExamToLogin('Ujian telah ditutup dan sesi untuk NIS sebelumnya telah dikunci (1 kali pengerjaan).');
+  }
+
   function startTimer() {
+    clearInterval(timerInterval);
     timerInterval = setInterval(function() {
       remainingTime--;
-      const mins = Math.floor(remainingTime / 60);
-      const secs = remainingTime % 60;
-      document.getElementById('time-remaining').innerText =
+      const mins = Math.max(0, Math.floor(remainingTime / 60));
+      const secs = Math.max(0, remainingTime % 60);
+      document.getElementById('time-remaining').textContent =
         String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
       if (remainingTime <= 300) {
         document.getElementById('timer-display').style.color = '#ef4444';
@@ -524,8 +695,8 @@ ${sharedHeadStyles}
 
     violationCount++;
     const remaining = Math.max(0, CBT_CONFIG.maxViolations - violationCount);
-    document.getElementById('violation-used').innerText = String(violationCount);
-    document.getElementById('violation-count').innerText = String(remaining);
+    document.getElementById('violation-used').textContent = String(violationCount);
+    document.getElementById('violation-count').textContent = String(remaining);
     document.getElementById('violation-alert').style.display = 'block';
     if (violationCount >= CBT_CONFIG.maxViolations) {
       finishAndExit();
@@ -577,12 +748,13 @@ ${sharedHeadStyles}
 `;
   }
 
-  // Default: CBT Native Mode (1 question per screen, Previous/Next buttons, deterministic per-student shuffle, 1x submit, Exit button)
+  /* Default: CBT Native Mode (1 question per screen, Previous/Next buttons, deterministic per-student shuffle, Base64 embedded images, score & correct count after Submit, live Google Sheets 1x-submit check, Tutup Ujian back to Login) */
   return `<!-- ======================================================= -->
 <!-- CBT MASTER - SCRIPT BLOGGER MODE CBT INTERAKTIF         -->
 <!-- Fitur: Soal 1 per 1 (Sebelumnya/Berikutnya), Acak Nomor -->
-<!-- per Siswa (NIS), Fullscreen Tanpa Header/Sidebar,       -->
-<!-- Submit 1x, Tombol Keluar Ujian, Timer & Anti-Curang     -->
+<!-- per Siswa (NIS), Gambar Tersemat Permanen, Nilai &      -->
+<!-- Jumlah Benar Setelah Submit, Cek 1x Submit Google Sheets-->
+<!-- & Tombol Tutup Ujian Kembali ke Login                   -->
 <!-- Mata Pelajaran: ${safeSubject} - ${safeTitle} -->
 <!-- Token Ujian: ${exam.token} -->
 <!-- ======================================================= -->
@@ -590,7 +762,7 @@ ${sharedHeadStyles}
 <style>
 ${sharedHeadStyles}
 
-  #cbt-exam-area, #cbt-result-screen, #cbt-exit-screen {
+  #cbt-exam-area, #cbt-result-screen {
     display: none;
     padding: 24px 24px calc(104px + env(safe-area-inset-bottom, 0px)) 24px;
   }
@@ -685,6 +857,17 @@ ${sharedHeadStyles}
     margin: 0 0 20px 0;
   }
 
+  .cbt-q-img-fallback {
+    display: none;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fcd34d;
+    padding: 12px 14px;
+    border-radius: 10px;
+    font-size: 0.82rem;
+    line-height: 1.45;
+  }
+
   .cbt-option-item {
     display: flex;
     align-items: center;
@@ -766,16 +949,75 @@ ${sharedHeadStyles}
   }
 
   .cbt-btn-exit {
-    background: #dc2626;
+    background: #2563eb;
     color: #ffffff;
-    margin-top: 20px;
+    margin-top: 16px;
+    padding: 14px 28px;
+    font-size: 0.95rem;
+  }
+
+  .cbt-btn-exit:hover {
+    background: #1d4ed8;
+  }
+
+  .cbt-score-card {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(37, 99, 235, 0.16));
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    border-radius: 14px;
+    padding: 22px 18px;
+    margin: 20px auto;
+    max-width: 520px;
+  }
+
+  .cbt-score-label {
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: #94a3b8;
+    font-weight: 700;
+  }
+
+  .cbt-score-main {
+    font-size: 2.4rem;
+    font-weight: 800;
+    color: #34d399;
+    margin: 6px 0;
+    line-height: 1.1;
+  }
+
+  .cbt-kkm-badge {
+    display: inline-block;
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    margin-bottom: 8px;
+  }
+
+  .cbt-kkm-pass {
+    background: rgba(16, 185, 129, 0.22);
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.5);
+  }
+
+  .cbt-kkm-retry {
+    background: rgba(245, 158, 11, 0.2);
+    color: #fcd34d;
+    border: 1px solid rgba(245, 158, 11, 0.5);
+  }
+
+  .cbt-correct-summary {
+    font-size: 0.95rem;
+    color: #e2e8f0;
+    font-weight: 600;
+    margin-top: 6px;
   }
 
   .cbt-result-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
     gap: 12px;
-    margin: 24px 0;
+    margin: 20px 0;
     text-align: left;
   }
 
@@ -789,7 +1031,7 @@ ${sharedHeadStyles}
   @media (max-width: 768px) {
     .cbt-shell { margin: 0; border-radius: 0; border: none; min-height: 100dvh; padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px)); }
     .cbt-header { padding: 12px 16px; }
-    #cbt-exam-area, #cbt-result-screen, #cbt-exit-screen { padding: 14px 14px calc(112px + env(safe-area-inset-bottom, 0px)) 14px; }
+    #cbt-exam-area, #cbt-result-screen { padding: 14px 14px calc(112px + env(safe-area-inset-bottom, 0px)) 14px; }
     .cbt-question-card { padding: 16px; }
   }
 </style>
@@ -817,12 +1059,13 @@ ${sharedHeadStyles}
     <div id="cbt-login-screen">
       <h3 style="margin-top:0; color:#f8fafc;">PORTAL UJIAN SEKOLAH</h3>
       <p style="color:#94a3b8; font-size:0.9rem; margin-bottom:16px;">Soal tampil satu per satu &amp; nomor diacak unik per siswa. Jawaban hanya dapat disubmit 1 kali.</p>
+      <div id="cbt-login-notice" class="cbt-notice-box"></div>
       <div id="cbt-login-error" class="cbt-error-box"></div>
       <input type="text" id="student-name" placeholder="Nama Lengkap Siswa" required />
       <input type="text" id="student-id" placeholder="Nomor Induk Siswa (NIS)" required />
       <input type="text" id="student-class" placeholder="Kelas (Contoh: XII IPA 1)" required />
       <input type="text" id="exam-token-input" placeholder="MASUKKAN TOKEN" style="text-transform: uppercase; letter-spacing: 2px;" required />
-      <button type="button" onclick="startCbtExam()">MULAI UJIAN SEKARANG</button>
+      <button type="button" id="btn-start-exam" onclick="startCbtExam()">MULAI UJIAN SEKARANG</button>
     </div>
 
     <!-- Area Soal CBT Satu per Satu -->
@@ -840,8 +1083,11 @@ ${sharedHeadStyles}
 
       <div class="cbt-question-card">
         <span class="cbt-q-badge" id="cbt-q-badge">Soal #1</span>
-        <div id="cbt-q-image-wrap" style="display:none; margin-bottom:14px; text-align:center;">
-          <img id="cbt-q-image" src="" alt="Gambar Soal" referrerpolicy="no-referrer" style="max-width:100%; max-height:320px; border-radius:10px; border:1px solid #334155;" />
+        <div id="cbt-q-image-wrap" style="display:none; margin-bottom:16px; text-align:center;">
+          <img id="cbt-q-image" src="" alt="Gambar Soal" referrerpolicy="no-referrer" style="max-width:100%; max-height:360px; border-radius:10px; border:1px solid #334155; background:#ffffff;" />
+          <div id="cbt-q-image-fallback" class="cbt-q-img-fallback">
+            Gambar soal eksternal tidak dapat dimuat oleh browser. Mohon beri tahu guru/pengawas untuk menyematkan gambar di Dashboard Guru.
+          </div>
         </div>
         <p class="cbt-q-text" id="cbt-q-text"></p>
         <div id="cbt-options-list"></div>
@@ -854,10 +1100,18 @@ ${sharedHeadStyles}
       </div>
     </div>
 
-    <!-- Halaman Hasil & Tombol Keluar Ujian -->
+    <!-- Halaman Hasil Ujian & Tombol Tutup Ujian Kembali ke Login -->
     <div id="cbt-result-screen" style="text-align:center;">
       <h2 style="color:#34d399; margin-bottom:6px;">Ujian Selesai &amp; Berhasil Disubmit!</h2>
-      <p id="res-sync-note" style="color:#94a3b8; font-size:0.9rem;">Jawaban Anda telah dikunci (1 kali pengerjaan).</p>
+      <p id="res-sync-note" style="color:#94a3b8; font-size:0.9rem; margin-top:0;">Jawaban Anda telah dikunci (maksimal 1 kali pengerjaan).</p>
+
+      <div class="cbt-score-card">
+        <div id="res-score-title" class="cbt-score-label">NILAI HASIL UJIAN</div>
+        <div id="res-score-main" class="cbt-score-main">0 / 100</div>
+        <div id="res-kkm-badge" class="cbt-kkm-badge" style="display:none;"></div>
+        <div id="res-correct-summary" class="cbt-correct-summary"></div>
+      </div>
+
       <div class="cbt-result-grid">
         <div class="cbt-result-box">
           <div style="font-size:0.75rem; color:#94a3b8;">Nama Siswa</div>
@@ -868,21 +1122,16 @@ ${sharedHeadStyles}
           <div id="res-nis" style="font-weight:bold; margin-top:4px;"></div>
         </div>
         <div class="cbt-result-box">
-          <div id="res-score-label" style="font-size:0.75rem; color:#94a3b8;">Nilai Akhir</div>
-          <div id="res-score" style="font-weight:bold; font-size:1.15rem; color:#34d399; margin-top:4px;"></div>
+          <div style="font-size:0.75rem; color:#94a3b8;">Kelas</div>
+          <div id="res-class" style="font-weight:bold; margin-top:4px;"></div>
         </div>
         <div class="cbt-result-box">
           <div style="font-size:0.75rem; color:#94a3b8;">Pelanggaran Tab</div>
           <div id="res-violations" style="font-weight:bold; margin-top:4px;"></div>
         </div>
       </div>
-      <button type="button" class="cbt-btn cbt-btn-exit" onclick="exitCbtExam()">Keluar Ujian</button>
-    </div>
 
-    <!-- Halaman Keluar -->
-    <div id="cbt-exit-screen" style="text-align:center; padding: 48px 20px;">
-      <h2 style="color:#60a5fa; margin-bottom:8px;">Ujian Telah Ditutup</h2>
-      <p style="color:#94a3b8; font-size:0.95rem;">Terima kasih telah mengikuti ujian. Anda sekarang dapat menutup halaman browser ini.</p>
+      <button type="button" class="cbt-btn cbt-btn-exit" onclick="closeExamToLogin()">Tutup Ujian &amp; Kembali ke Login</button>
     </div>
   </div>
 </div>
@@ -903,8 +1152,13 @@ ${sharedHeadStyles}
   const CBT_CONFIG = {
     examId: ${serializeForScript(exam.id)},
     token: ${serializeForScript(exam.token)},
+    subjectLabel: ${serializeForScript(exam.subject)},
+    classLabel: ${serializeForScript(exam.className)},
+    durationMinutes: ${exam.durationMinutes},
     durationSeconds: ${exam.durationMinutes} * 60,
+    passingScore: ${passingScore},
     formActionUrl: ${serializeForScript(exam.formActionUrl || '')},
+    googleSheetId: ${serializeForScript(googleSheetId)},
     sectionCount: ${exam.sectionCount || 0},
     identityFields: ${serializeForScript(exam.identityFields || {})},
     allowFullscreen: ${exam.antiCheat.fullscreen},
@@ -969,10 +1223,24 @@ ${sharedHeadStyles}
   }
 
   function showLoginError(msg) {
+    const noticeEl = document.getElementById('cbt-login-notice');
+    if (noticeEl) noticeEl.style.display = 'none';
     const el = document.getElementById('cbt-login-error');
     el.textContent = msg;
     el.style.display = 'block';
   }
+
+  function showLoginNotice(msg) {
+    const errEl = document.getElementById('cbt-login-error');
+    if (errEl) errEl.style.display = 'none';
+    const el = document.getElementById('cbt-login-notice');
+    if (el) {
+      el.textContent = msg;
+      el.style.display = 'block';
+    }
+  }
+
+${sharedSheetCheckScript}
 
   async function requestWakeLock() {
     if (CBT_CONFIG.keepAwake && 'wakeLock' in navigator) {
@@ -1011,7 +1279,8 @@ ${sharedHeadStyles}
     updateFullscreenUi();
   }
 
-  function startCbtExam() {
+  async function startCbtExam() {
+    const btn = document.getElementById('btn-start-exam');
     try {
       const name = document.getElementById('student-name').value.trim();
       const id = document.getElementById('student-id').value.trim();
@@ -1027,11 +1296,11 @@ ${sharedHeadStyles}
         return;
       }
 
-      const storageKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + id.toLowerCase();
+      const storageKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + normalizeNisVal(id);
       let alreadyDone = false;
       try { alreadyDone = localStorage.getItem(storageKey) === '1'; } catch (e) {}
       if (alreadyDone) {
-        showLoginError('NIS ' + id + ' sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat submit 1 kali.');
+        showLoginError('NIS ' + id + ' sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.');
         return;
       }
 
@@ -1040,12 +1309,39 @@ ${sharedHeadStyles}
         return;
       }
 
+      if (CBT_CONFIG.googleSheetId) {
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Memeriksa data Google Sheets...';
+        }
+        const inSheets = await checkSheetAlreadySubmitted(id);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'MULAI UJIAN SEKARANG';
+        }
+        if (inSheets) {
+          try { localStorage.setItem(storageKey, '1'); } catch (e) {}
+          showLoginError('NIS ' + id + ' sudah tercatat mengirimkan jawaban di Google Form / Google Sheets. Anda tidak dapat mengikuti ujian lebih dari 1 kali.');
+          return;
+        }
+      }
+
       currentStudent = { name: name, id: id, className: className };
       studentQuestions = CBT_CONFIG.shuffleQuestions
         ? shuffleForStudent(CBT_CONFIG.questions, CBT_CONFIG.examId, id)
         : CBT_CONFIG.questions.slice();
       currentIndex = 0;
       studentAnswers = {};
+      isSubmitted = false;
+      remainingTime = CBT_CONFIG.durationSeconds;
+      violationCount = 0;
+      lastViolationAt = 0;
+
+      document.getElementById('time-remaining').textContent = String(CBT_CONFIG.durationMinutes).padStart(2, '0') + ':00';
+      document.getElementById('timer-display').style.color = '#f59e0b';
+      document.getElementById('violation-alert').style.display = 'none';
+      document.getElementById('cbt-login-error').style.display = 'none';
+      document.getElementById('cbt-login-notice').style.display = 'none';
 
       const packetCode = hashSeed(CBT_CONFIG.examId + '::' + id.toLowerCase()).toString(36).toUpperCase().slice(0, 4);
       document.getElementById('cbt-student-meta').textContent =
@@ -1053,6 +1349,7 @@ ${sharedHeadStyles}
         (CBT_CONFIG.shuffleQuestions ? ' | Paket Acak: #' + packetCode : '');
 
       document.getElementById('cbt-login-screen').style.display = 'none';
+      document.getElementById('cbt-result-screen').style.display = 'none';
       document.getElementById('cbt-exam-area').style.display = 'block';
 
       if (CBT_CONFIG.allowFullscreen) {
@@ -1068,6 +1365,10 @@ ${sharedHeadStyles}
       startTimer();
       initAntiCheat();
     } catch (err) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'MULAI UJIAN SEKARANG';
+      }
       showLoginError('Terjadi kendala saat memulai ujian. Muat ulang halaman lalu coba lagi.');
     }
   }
@@ -1107,12 +1408,27 @@ ${sharedHeadStyles}
 
     const imgWrap = document.getElementById('cbt-q-image-wrap');
     const imgEl = document.getElementById('cbt-q-image');
+    const imgFallback = document.getElementById('cbt-q-image-fallback');
     if (isSafeImageSrc(q.imageUrl)) {
+      imgEl.onload = function() {
+        imgEl.style.display = 'inline-block';
+        if (imgFallback) imgFallback.style.display = 'none';
+      };
+      imgEl.onerror = function() {
+        imgEl.style.display = 'none';
+        if (imgFallback) imgFallback.style.display = 'block';
+      };
+      imgEl.style.display = 'inline-block';
+      if (imgFallback) imgFallback.style.display = 'none';
       imgEl.referrerPolicy = 'no-referrer';
       imgEl.src = q.imageUrl;
       imgWrap.style.display = 'block';
     } else {
+      imgEl.onload = null;
+      imgEl.onerror = null;
       imgEl.src = '';
+      imgEl.style.display = 'none';
+      if (imgFallback) imgFallback.style.display = 'none';
       imgWrap.style.display = 'none';
     }
 
@@ -1223,6 +1539,7 @@ ${sharedHeadStyles}
     if (isSubmitted) return;
     isSubmitted = true;
     clearInterval(timerInterval);
+    timerInterval = null;
 
     /* Kirim real-time ke Google Form (/formResponse) -> Google Sheets jika tertaut */
     if (CBT_CONFIG.formActionUrl) {
@@ -1263,35 +1580,58 @@ ${sharedHeadStyles}
       fetch(CBT_CONFIG.formActionUrl, {
         method: 'POST',
         mode: 'no-cors',
+        keepalive: true,
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: formData.toString()
       }).catch(function(){});
     }
 
-    const graded = studentQuestions.filter(function(q) { return q.correctAnswer >= 0; });
+    const graded = studentQuestions.filter(function(q) { return typeof q.correctAnswer === 'number' && q.correctAnswer >= 0; });
     const answeredCount = studentQuestions.filter(isAnswered).length;
     let correct = 0;
     graded.forEach(function(q) {
       if (studentAnswers[q.id] === q.correctAnswer) correct++;
     });
 
-    const storageKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + currentStudent.id.toLowerCase();
+    const storageKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + normalizeNisVal(currentStudent.id);
     try { localStorage.setItem(storageKey, '1'); } catch (e) {}
 
     document.getElementById('res-name').textContent = currentStudent.name;
     document.getElementById('res-nis').textContent = currentStudent.id;
+    document.getElementById('res-class').textContent = currentStudent.className;
+    document.getElementById('res-violations').textContent = violationCount + ' kali';
+
+    const scoreTitleEl = document.getElementById('res-score-title');
+    const scoreMainEl = document.getElementById('res-score-main');
+    const kkmBadgeEl = document.getElementById('res-kkm-badge');
+    const correctSummaryEl = document.getElementById('res-correct-summary');
+
     if (graded.length > 0) {
       const score = Math.round((correct / graded.length) * 100);
-      document.getElementById('res-score-label').textContent = 'Nilai Akhir';
-      document.getElementById('res-score').textContent = score + ' / 100';
+      const passed = score >= CBT_CONFIG.passingScore;
+      scoreTitleEl.textContent = 'NILAI HASIL UJIAN';
+      scoreMainEl.textContent = score + ' / 100';
+      scoreMainEl.style.color = passed ? '#34d399' : '#fbbf24';
+      kkmBadgeEl.textContent = passed
+        ? 'TUNTAS (KKM ' + CBT_CONFIG.passingScore + ')'
+        : 'BELUM TUNTAS (KKM ' + CBT_CONFIG.passingScore + ')';
+      kkmBadgeEl.className = 'cbt-kkm-badge ' + (passed ? 'cbt-kkm-pass' : 'cbt-kkm-retry');
+      kkmBadgeEl.style.display = 'inline-block';
+      correctSummaryEl.textContent =
+        'Jawaban Benar: ' + correct + ' dari ' + graded.length + ' soal berkunci (Terjawab: ' + answeredCount + ' dari ' + studentQuestions.length + ' soal)';
     } else {
-      document.getElementById('res-score-label').textContent = 'Terjawab';
-      document.getElementById('res-score').textContent = answeredCount + ' / ' + studentQuestions.length + ' (Dinilai di Quiz)';
+      scoreTitleEl.textContent = 'RINGKASAN PENGERJAAN';
+      scoreMainEl.textContent = answeredCount + ' / ' + studentQuestions.length + ' Soal';
+      scoreMainEl.style.color = '#60a5fa';
+      kkmBadgeEl.style.display = 'none';
+      correctSummaryEl.textContent = 'Jawaban berhasil direkam. Nilai akhir dihitung otomatis pada Google Form Quiz / Google Sheets guru.';
     }
+
     if (CBT_CONFIG.formActionUrl) {
-      document.getElementById('res-sync-note').textContent = 'Jawaban Anda telah dikirim real-time ke Google Form & Google Sheets (maksimal 1x pengerjaan).';
+      document.getElementById('res-sync-note').textContent = 'Jawaban Anda telah dikirim real-time ke Google Form & Google Sheets (maksimal 1 kali pengerjaan).';
+    } else {
+      document.getElementById('res-sync-note').textContent = 'Jawaban Anda telah tersimpan dan sesi dikunci (maksimal 1 kali pengerjaan).';
     }
-    document.getElementById('res-violations').textContent = violationCount + ' kali';
 
     document.getElementById('cbt-fs-overlay').style.display = 'none';
     document.getElementById('cbt-exam-area').style.display = 'none';
@@ -1299,20 +1639,50 @@ ${sharedHeadStyles}
     updateFullscreenUi();
   }
 
-  function exitCbtExam() {
+  function closeExamToLogin() {
+    clearInterval(timerInterval);
+    timerInterval = null;
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(function(){});
     }
+    document.getElementById('cbt-fs-overlay').style.display = 'none';
+    document.getElementById('violation-alert').style.display = 'none';
+    document.getElementById('cbt-exam-area').style.display = 'none';
     document.getElementById('cbt-result-screen').style.display = 'none';
-    document.getElementById('cbt-exit-screen').style.display = 'block';
+    document.getElementById('cbt-login-screen').style.display = 'block';
+
+    remainingTime = CBT_CONFIG.durationSeconds;
+    violationCount = 0;
+    lastViolationAt = 0;
+    studentQuestions = [];
+    currentIndex = 0;
+    studentAnswers = {};
+    currentStudent = { name: '', id: '', className: '' };
+    isSubmitted = false;
+
+    document.getElementById('time-remaining').textContent = String(CBT_CONFIG.durationMinutes).padStart(2, '0') + ':00';
+    document.getElementById('timer-display').style.color = '#f59e0b';
+    document.getElementById('cbt-student-meta').textContent =
+      'Mata Pelajaran: ' + CBT_CONFIG.subjectLabel + ' | Kelas: ' + CBT_CONFIG.classLabel;
+
+    document.getElementById('student-name').value = '';
+    document.getElementById('student-id').value = '';
+    document.getElementById('student-class').value = '';
+    document.getElementById('exam-token-input').value = '';
+
+    showLoginNotice('Ujian telah ditutup & jawaban telah tersimpan. Halaman kembali ke login (setiap NIS hanya dapat mengikuti ujian 1 kali).');
+    const container = document.getElementById('cbt-container');
+    if (container) container.scrollTop = 0;
+    updateFullscreenUi();
   }
 
   function startTimer() {
+    clearInterval(timerInterval);
     timerInterval = setInterval(function() {
       remainingTime--;
-      const mins = Math.floor(remainingTime / 60);
-      const secs = remainingTime % 60;
-      document.getElementById('time-remaining').innerText =
+      const mins = Math.max(0, Math.floor(remainingTime / 60));
+      const secs = Math.max(0, remainingTime % 60);
+      document.getElementById('time-remaining').textContent =
         String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
       if (remainingTime <= 300) {
         document.getElementById('timer-display').style.color = '#ef4444';
@@ -1332,8 +1702,8 @@ ${sharedHeadStyles}
 
     violationCount++;
     const remaining = Math.max(0, CBT_CONFIG.maxViolations - violationCount);
-    document.getElementById('violation-used').innerText = String(violationCount);
-    document.getElementById('violation-count').innerText = String(remaining);
+    document.getElementById('violation-used').textContent = String(violationCount);
+    document.getElementById('violation-count').textContent = String(remaining);
     document.getElementById('violation-alert').style.display = 'block';
     if (violationCount >= CBT_CONFIG.maxViolations) {
       submitCbtExam();

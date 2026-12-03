@@ -2,12 +2,35 @@ import React, { useState, useEffect, useRef } from 'react';
 import { AnswerValue, Exam, Question, StudentSubmission } from '../types';
 import { shuffleQuestionsForStudent, getStudentPacketCode } from '../utils/shuffle';
 import {
+  checkStudentSubmissionInGoogleSheet,
+  extractGoogleSheetId,
   fetchQuestionsFromGoogleForm,
   getDisplayImageUrl,
   isPlaceholderGoogleFormUrl,
   submitAnswersToGoogleForm,
 } from '../utils/googleFormApi';
 import { Key, Clock, ShieldAlert, CheckCircle2, AlertTriangle, Monitor, Play, Award, LogOut, ChevronLeft, ChevronRight, Shuffle, Loader2, Maximize2 } from 'lucide-react';
+
+const SUBMITTED_STORAGE_KEY = 'cbt_submitted_registry_v1';
+
+function loadSubmittedRegistry(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(SUBMITTED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSubmittedRegistry(next: Record<string, boolean>) {
+  try {
+    localStorage.setItem(SUBMITTED_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 interface StudentPortalProps {
   exams: Exam[];
@@ -32,13 +55,17 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState<number>(0);
   const [packetCode, setPacketCode] = useState<string>('');
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [loadingMessage, setLoadingMessage] = useState<string>('');
   const [isLoadingForm, setIsLoadingForm] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [showSubmitModal, setShowSubmitModal] = useState<boolean>(false);
   const [autoSubmitReason, setAutoSubmitReason] = useState<string | null>(null);
 
-  // Track submitted students (1 submission per NIS per Exam)
-  const [submittedRegistry, setSubmittedRegistry] = useState<Record<string, boolean>>({});
+  // Track submitted students persistently across reloads (1 submission per NIS per Exam)
+  const [submittedRegistry, setSubmittedRegistry] = useState<Record<string, boolean>>(() =>
+    loadSubmittedRegistry()
+  );
 
   // Timer & Anti cheat state
   const [remainingSeconds, setRemainingSeconds] = useState<number>(currentExam ? currentExam.durationMinutes * 60 : 3600);
@@ -49,6 +76,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   const [answers, setAnswers] = useState<Record<string, AnswerValue>>({});
   const [submissionResult, setSubmissionResult] = useState<StudentSubmission | null>(null);
   const lastViolationTimeRef = useRef<number>(0);
+  const submissionLockRef = useRef<boolean>(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   // Refs to ensure auto-submit callbacks always read latest answers & state
@@ -242,9 +270,49 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     return true;
   };
 
+  const markStudentSubmitted = (examId: string, nis: string) => {
+    const key = `${examId}_${nis.trim().toLowerCase()}`;
+    setSubmittedRegistry(prev => {
+      const next = { ...prev, [key]: true };
+      saveSubmittedRegistry(next);
+      return next;
+    });
+  };
+
+  const handleCloseExamToLogin = () => {
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+    if (wakeLockRef.current) {
+      wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+    submissionLockRef.current = false;
+    setIsFullscreenActive(false);
+    setNeedsFullscreenResume(false);
+    setShowWarningBanner(false);
+    setShowSubmitModal(false);
+    setAutoSubmitReason(null);
+    setIsExited(false);
+    setIsFinished(false);
+    setIsExamStarted(false);
+    setSubmissionResult(null);
+    setStudentName('');
+    setStudentId('');
+    setStudentClass('');
+    setEnteredToken('');
+    setAnswers({});
+    setTabSwitches(0);
+    setLoginError(null);
+    setLoginNotice(
+      'Ujian sebelumnya telah ditutup dan jawaban telah tersimpan. Setiap NIS hanya dapat mengikuti ujian 1 (satu) kali.'
+    );
+  };
+
   const handleStartExam = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
+    setLoginNotice(null);
 
     if (!studentName.trim() || !studentId.trim() || !studentClass.trim()) {
       setLoginError('Mohon lengkapi Nama Lengkap, NIS, dan Kelas terlebih dahulu.');
@@ -255,13 +323,38 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       return;
     }
 
-    // Check if this student already submitted this exam (1 submission limit)
+    // 1. Check local browser lock (persisted in localStorage)
     const submissionKey = `${currentExam.id}_${studentId.trim().toLowerCase()}`;
-    if (submittedRegistry[submissionKey]) {
+    const latestRegistry = { ...loadSubmittedRegistry(), ...submittedRegistry };
+    if (latestRegistry[submissionKey]) {
       setLoginError(
-        `NIS ${studentId.trim()} (${studentName.trim()}) sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat submit 1 kali.`
+        `NIS ${studentId.trim()} (${studentName.trim()}) sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.`
       );
       return;
+    }
+
+    // 2. Check live Google Sheets record if a real Google Sheet URL is linked
+    if (extractGoogleSheetId(currentExam.googleSheetUrl)) {
+      setIsLoadingForm(true);
+      setLoadingMessage('Memeriksa data riwayat ujian di Google Sheets...');
+      try {
+        const sheetCheck = await checkStudentSubmissionInGoogleSheet(
+          currentExam.googleSheetUrl,
+          studentId.trim()
+        );
+        if (sheetCheck.checked && sheetCheck.alreadySubmitted) {
+          markStudentSubmitted(currentExam.id, studentId.trim());
+          setIsLoadingForm(false);
+          setLoadingMessage('');
+          setLoginError(sheetCheck.message);
+          return;
+        }
+      } catch {
+        // Fallback cleanly to local lock if Sheets is temporarily unreachable
+      } finally {
+        setIsLoadingForm(false);
+        setLoadingMessage('');
+      }
     }
 
     let examToUse = currentExam;
@@ -274,6 +367,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
 
     if (needsSync) {
       setIsLoadingForm(true);
+      setLoadingMessage('Mengambil soal & gambar dari Google Form...');
       try {
         const fetched = await fetchQuestionsFromGoogleForm(currentExam.googleFormUrl);
         examToUse = {
@@ -289,6 +383,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
         onUpdateExam?.(examToUse);
       } catch (err) {
         setIsLoadingForm(false);
+        setLoadingMessage('');
         setLoginError(
           err instanceof Error
             ? `Gagal memuat soal dari Google Form: ${err.message}`
@@ -297,6 +392,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
         return;
       } finally {
         setIsLoadingForm(false);
+        setLoadingMessage('');
       }
     }
 
@@ -305,6 +401,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       ? shuffleQuestionsForStudent(examToUse.questions, examToUse.id, studentId)
       : [...examToUse.questions];
 
+    submissionLockRef.current = false;
     setShuffledQuestions(qList);
     setPacketCode(
       examToUse.antiCheat.shuffleQuestions
@@ -337,6 +434,9 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   };
 
   const calculateScoreAndSubmit = async () => {
+    if (submissionLockRef.current) return;
+    submissionLockRef.current = true;
+
     const {
       answers: latestAnswers,
       shuffledQuestions: latestQuestions,
@@ -348,9 +448,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       currentExam: latestExam,
     } = latestStateRef.current;
 
-    if (!latestExam) return;
+    if (!latestExam) {
+      submissionLockRef.current = false;
+      return;
+    }
 
     setIsSubmitting(true);
+
+    // Lock immediately in localStorage so refreshing during submission cannot retake
+    markStudentSubmitted(latestExam.id, latestId);
 
     let correctCount = 0;
     const totalQuestions = latestQuestions.length;
@@ -399,6 +505,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       maxScore: 100,
       percentage: score,
       hasAnswerKeys,
+      correctCount,
+      gradedCount: gradedQuestions.length,
       answeredCount,
       totalQuestions,
       timeSpentSeconds: timeSpent,
@@ -408,10 +516,6 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       googleFormSubmitted,
       googleFormSubmitMessage,
     };
-
-    // Mark as submitted in registry (1 submission limit)
-    const submissionKey = `${latestExam.id}_${latestId.trim().toLowerCase()}`;
-    setSubmittedRegistry(prev => ({ ...prev, [submissionKey]: true }));
 
     setIsSubmitting(false);
     setShowSubmitModal(false);
@@ -426,37 +530,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   };
 
   if (isExited) {
-    return (
-      <div className="max-w-xl mx-auto px-4 py-20 text-center">
-        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-8 shadow-2xl space-y-6">
-          <div className="w-16 h-16 bg-blue-500/20 text-blue-400 rounded-full flex items-center justify-center mx-auto border border-blue-500/30">
-            <CheckCircle2 className="w-8 h-8" />
-          </div>
-          <div>
-            <h2 className="text-2xl font-bold text-white mb-2">Ujian Telah Ditutup</h2>
-            <p className="text-slate-400 text-sm">
-              Terima kasih telah mengikuti Ujian Sekolah. Jawaban Anda telah tersimpan dengan aman di sistem. Anda sekarang dapat menutup tab atau browser ini.
-            </p>
-          </div>
-          <button
-            onClick={() => {
-              setIsExited(false);
-              setIsExamStarted(false);
-              setIsFinished(false);
-              setStudentName('');
-              setStudentId('');
-              setStudentClass('');
-              setEnteredToken('');
-              setAnswers({});
-              setTabSwitches(0);
-            }}
-            className="bg-blue-600 hover:bg-blue-500 text-white font-medium px-6 py-2.5 rounded-xl text-sm transition-all shadow-lg"
-          >
-            Kembali ke Beranda Ujian
-          </button>
-        </div>
-      </div>
-    );
+    handleCloseExamToLogin();
+    return null;
   }
 
   if (isFinished && submissionResult) {
@@ -487,6 +562,53 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
             )}
           </div>
 
+          {/* Highlighted Score & Correct Count Card */}
+          <div className={`p-5 rounded-2xl border ${
+            submissionResult.hasAnswerKeys
+              ? isPassed
+                ? 'bg-emerald-500/10 border-emerald-500/30'
+                : 'bg-amber-500/10 border-amber-500/30'
+              : 'bg-blue-500/10 border-blue-500/30'
+          }`}>
+            {submissionResult.hasAnswerKeys ? (
+              <div className="flex flex-col sm:flex-row items-center justify-around gap-4">
+                <div>
+                  <span className="text-xs uppercase tracking-wider text-slate-400 block mb-1">Nilai Hasil Ujian</span>
+                  <div className={`text-4xl font-extrabold font-mono ${isPassed ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {submissionResult.score}
+                    <span className="text-base font-normal text-slate-400"> / 100</span>
+                  </div>
+                  <span className={`inline-block mt-1 text-xs font-semibold px-2.5 py-0.5 rounded-full ${
+                    isPassed ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                  }`}>
+                    {isPassed ? `Tuntas (KKM ${currentExam.passingScore})` : `Belum Tuntas (KKM ${currentExam.passingScore})`}
+                  </span>
+                </div>
+                <div className="h-12 w-px bg-slate-800 hidden sm:block" />
+                <div>
+                  <span className="text-xs uppercase tracking-wider text-slate-400 block mb-1">Jumlah Jawaban Benar</span>
+                  <div className="text-2xl font-bold text-white">
+                    <span className="text-emerald-400">{submissionResult.correctCount}</span> benar dari{' '}
+                    <span>{submissionResult.gradedCount}</span> soal
+                  </div>
+                  <span className="text-xs text-slate-400 block mt-1">
+                    Soal terjawab: {submissionResult.answeredCount} dari {submissionResult.totalQuestions} soal
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <span className="text-xs uppercase tracking-wider text-blue-300 block mb-1">Ringkasan Jawaban Terkirim</span>
+                <div className="text-2xl font-bold text-white">
+                  {submissionResult.answeredCount} terjawab dari {submissionResult.totalQuestions} soal
+                </div>
+                <p className="text-xs text-slate-300 mt-1">
+                  Nilai akhir dinilai otomatis oleh Google Form Quiz / Google Sheets.
+                </p>
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4 py-4 border-y border-slate-800 text-left">
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
               <span className="text-xs text-slate-400 block mb-1">Nama Siswa</span>
@@ -497,18 +619,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
               <span className="font-bold text-white text-sm">{submissionResult.studentId}</span>
             </div>
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
-              <span className="text-xs text-slate-400 block mb-1">
-                {submissionResult.hasAnswerKeys ? 'Nilai Akhir' : 'Soal Terjawab'}
-              </span>
-              {submissionResult.hasAnswerKeys ? (
-                <span className={`font-bold text-lg ${isPassed ? 'text-emerald-400' : 'text-amber-400'}`}>
-                  {submissionResult.score} <span className="text-xs text-slate-400">/ 100</span>
-                </span>
-              ) : (
-                <span className="font-bold text-emerald-400 text-sm">
-                  {submissionResult.answeredCount} / {submissionResult.totalQuestions} (Dinilai di Quiz)
-                </span>
-              )}
+              <span className="text-xs text-slate-400 block mb-1">Kelas</span>
+              <span className="font-bold text-white text-sm">{submissionResult.studentClass}</span>
             </div>
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
               <span className="text-xs text-slate-400 block mb-1">Pelanggaran Tab</span>
@@ -518,11 +630,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
 
           <div className="pt-4 flex flex-col sm:flex-row justify-center gap-4">
             <button
-              onClick={() => setIsExited(true)}
-              className="flex items-center justify-center space-x-2 bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 font-medium px-8 py-3 rounded-xl text-sm transition-all"
+              type="button"
+              onClick={handleCloseExamToLogin}
+              className="flex items-center justify-center space-x-2 bg-red-600 hover:bg-red-500 text-white font-bold px-8 py-3 rounded-xl text-sm transition-all shadow-lg shadow-red-600/25"
             >
               <LogOut className="w-4 h-4" />
-              <span>Keluar Ujian</span>
+              <span>Tutup Ujian &amp; Kembali ke Login</span>
             </button>
           </div>
         </div>
@@ -1052,6 +1165,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
               </div>
 
               <form onSubmit={handleStartExam} className="space-y-6 max-w-lg">
+                {loginNotice && (
+                  <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs p-4 rounded-xl flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <span>{loginNotice}</span>
+                  </div>
+                )}
+
                 {loginError && (
                   <div className="bg-red-500/10 border border-red-500/30 text-red-300 text-xs p-4 rounded-xl flex items-start gap-2.5">
                     <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
@@ -1131,7 +1251,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
                   {isLoadingForm ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Mengambil Soal dari Google Form...</span>
+                      <span>{loadingMessage || 'Mempersiapkan ujian...'}</span>
                     </>
                   ) : (
                     <>

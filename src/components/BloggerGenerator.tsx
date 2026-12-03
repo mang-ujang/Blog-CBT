@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Exam } from '../types';
 import { generateBloggerHTMLSnippet, BloggerScriptMode } from '../utils/bloggerGenerator';
-import { Copy, Check, Code, Sparkles } from 'lucide-react';
+import { extractGoogleSheetId } from '../utils/googleFormApi';
+import { Copy, Check, Code, Sparkles, Image as ImageIcon, ShieldCheck, KeyRound, AlertTriangle } from 'lucide-react';
 
 interface BloggerGeneratorProps {
   exams: Exam[];
@@ -22,6 +23,20 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
   const currentExam = exams.find(e => e.id === selectedExamId) || exams[0];
   const snippet = currentExam ? generateBloggerHTMLSnippet(currentExam, scriptMode) : '';
 
+  const embeddedImageCount = currentExam
+    ? currentExam.questions.filter(q => (q.imageUrl || '').startsWith('data:image/')).length
+    : 0;
+  const externalImageCount = currentExam
+    ? currentExam.questions.filter(q => Boolean(q.imageUrl) && !(q.imageUrl || '').startsWith('data:image/')).length
+    : 0;
+  const totalQuestionsWithKey = currentExam
+    ? currentExam.questions.filter(q => typeof q.correctAnswer === 'number' && q.correctAnswer >= 0).length
+    : 0;
+  const mcQuestionCount = currentExam
+    ? currentExam.questions.filter(q => !q.type || q.type === 'multiple_choice').length
+    : 0;
+  const hasRealSheetId = Boolean(currentExam && extractGoogleSheetId(currentExam.googleSheetUrl || ''));
+
   const handleCopy = () => {
     navigator.clipboard.writeText(snippet);
     setCopied(true);
@@ -39,7 +54,7 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
             </div>
             <h2 className="text-2xl font-bold text-white">Generator Skrip CBT Blogspot</h2>
             <p className="text-sm text-slate-400 mt-1">
-              Ubah blog sekolah Anda menjadi aplikasi Ujian Berbasis Komputer (CBT) layar penuh tanpa header/sidebar, dilengkapi soal satu per satu (Sebelumnya/Berikutnya), acak nomor per siswa, Timer, Token, dan Anti-Curang.
+              Ubah blog sekolah Anda menjadi aplikasi Ujian Berbasis Komputer (CBT) layar penuh tanpa header/sidebar, dilengkapi soal satu per satu (Sebelumnya/Berikutnya), acak nomor per siswa, nilai langsung setelah submit, cek 1x submit Google Sheets, dan tombol Tutup Ujian kembali ke login.
             </p>
           </div>
           <div>
@@ -74,11 +89,11 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
             <div className="flex items-center justify-between mb-1">
               <span className="font-bold text-sm">Mode CBT Interaktif (Rekomendasi)</span>
               <span className="text-[11px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded font-semibold">
-                Soal 1 per 1 &amp; Acak NIS
+                Soal 1 per 1 &amp; Nilai Instan
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Menampilkan soal satu per satu dengan tombol Sebelumnya &amp; Berikutnya, acak nomor soal unik per siswa (NIS), submit 1x, tombol Keluar Ujian, dan bebas error Refused to Connect.
+              Menampilkan soal satu per satu + gambar tersemat permanen, acak nomor per siswa (NIS), tampilan Nilai &amp; Jumlah Benar setelah Submit, cek 1x submit ke Google Sheets, serta tombol Tutup Ujian kembali ke login.
             </p>
           </button>
 
@@ -98,18 +113,18 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Menyematkan Google Form asli ke Blogspot fullscreen tanpa header/sidebar, lengkap dengan Timer, Token, kunci submit 1x, dan tombol Keluar Ujian.
+              Menyematkan Google Form asli ke Blogspot fullscreen tanpa header/sidebar, lengkap dengan Timer, Token, verifikasi 1x submit Google Sheets, dan tombol Tutup Ujian kembali ke login.
             </p>
           </button>
         </div>
 
         {/* Step by step installation guide */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
           <div className="bg-slate-950 border border-slate-800 p-5 rounded-xl">
             <span className="w-8 h-8 rounded-lg bg-blue-600/20 text-blue-400 flex items-center justify-center font-bold mb-3">1</span>
             <h4 className="font-semibold text-white text-sm mb-1">Salin Kode Skrip</h4>
             <p className="text-xs text-slate-400">
-              Klik tombol salin di bawah untuk menyalin kode HTML/JS/CSS lengkap yang telah disesuaikan dengan token dan bank soal ujian ini.
+              Klik tombol salin di bawah untuk menyalin kode HTML/JS/CSS lengkap yang telah disesuaikan dengan token, gambar soal, dan tautan Google Sheets ujian ini.
             </p>
           </div>
           <div className="bg-slate-950 border border-slate-800 p-5 rounded-xl">
@@ -128,27 +143,108 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
           </div>
         </div>
 
-        {/* Google Form Sync Status Banner */}
+        {/* Readiness checklist banners */}
         {currentExam && (
-          currentExam.formActionUrl ? (
-            <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-xl mb-6 text-xs text-emerald-300 space-y-1">
-              <p className="font-bold text-emerald-400">
-                ✓ Tersinkronisasi dengan Google Form ({currentExam.questions.length} butir soal siap pakai)
-              </p>
-              <p>
-                Skrip Blogger di bawah sudah memuat seluruh soal dari Google Form Anda beserta endpoint pengiriman otomatis ke Google Form &amp; Google Sheets.
-              </p>
+          <div className="space-y-3 mb-6">
+            {currentExam.formActionUrl ? (
+              <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-xl text-xs text-emerald-300 space-y-1">
+                <p className="font-bold text-emerald-400">
+                  ✓ Tersinkronisasi dengan Google Form ({currentExam.questions.length} butir soal siap pakai)
+                </p>
+                <p>
+                  Skrip Blogger di bawah sudah memuat seluruh soal dari Google Form Anda beserta pengiriman otomatis ke Google Form &amp; Google Sheets.
+                </p>
+              </div>
+            ) : (
+              <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-300 space-y-1">
+                <p className="font-bold text-amber-400">
+                  ℹ️ Soal Google Form Belum Ditarik untuk Ujian Ini
+                </p>
+                <p>
+                  Buka <b>Dashboard Guru &rarr; Pengaturan &amp; Google Form</b>, tempel tautan Google Form asli Anda lalu klik tombol <b>&quot;Ambil Soal dari Google Form&quot;</b> agar seluruh soal &amp; gambar asli otomatis tersemat di skrip Blogspot.
+                </p>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* Image embedding status */}
+              <div
+                className={`p-3.5 rounded-xl border text-xs ${
+                  externalImageCount > 0
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-300'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-semibold mb-1 text-white">
+                  {externalImageCount > 0 ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  ) : (
+                    <ImageIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+                  )}
+                  <span>Status Gambar Soal</span>
+                </div>
+                {externalImageCount > 0 ? (
+                  <p className="text-amber-300 leading-relaxed">
+                    Ada <b>{externalImageCount} gambar tautan eksternal</b> yang berisiko gagal tampil di Blogspot. Klik ulang <b>&quot;Ambil Soal dari Google Form&quot;</b> atau klik <b>&quot;Sematkan ke Blogspot&quot;</b> di tab Butir Soal.
+                  </p>
+                ) : embeddedImageCount > 0 ? (
+                  <p className="text-emerald-300 leading-relaxed">
+                    <b>{embeddedImageCount} gambar soal</b> sudah tersemat permanen langsung di dalam skrip Blogspot (pasti tampil di semua browser siswa).
+                  </p>
+                ) : (
+                  <p className="text-slate-400 leading-relaxed">
+                    Tidak ada gambar pada bank soal ini. Jika soal Google Form bergambar, tarik ulang soal agar gambar otomatis tersemat.
+                  </p>
+                )}
+              </div>
+
+              {/* Answer key status */}
+              <div
+                className={`p-3.5 rounded-xl border text-xs ${
+                  mcQuestionCount > 0 && totalQuestionsWithKey === 0
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-300'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-semibold mb-1 text-white">
+                  <KeyRound className={`w-4 h-4 shrink-0 ${totalQuestionsWithKey > 0 ? 'text-emerald-400' : 'text-amber-400'}`} />
+                  <span>Nilai &amp; Jumlah Benar</span>
+                </div>
+                {totalQuestionsWithKey > 0 ? (
+                  <p className="text-emerald-300 leading-relaxed">
+                    <b>{totalQuestionsWithKey} soal</b> memiliki kunci jawaban. Setelah Submit, siswa langsung melihat <b>Nilai (0–100)</b> &amp; jumlah jawaban benar.
+                  </p>
+                ) : (
+                  <p className="text-amber-300 leading-relaxed">
+                    Kunci jawaban belum ditandai (Google Form menyembunyikan kunci Quiz). Tandai kunci di tab <b>Butir Soal</b> agar nilai &amp; jumlah benar tampil langsung setelah Submit.
+                  </p>
+                )}
+              </div>
+
+              {/* Google Sheets 1x-submit protection status */}
+              <div
+                className={`p-3.5 rounded-xl border text-xs ${
+                  hasRealSheetId
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                    : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-semibold mb-1 text-white">
+                  <ShieldCheck className={`w-4 h-4 shrink-0 ${hasRealSheetId ? 'text-emerald-400' : 'text-amber-400'}`} />
+                  <span>Proteksi 1x Submit (Sheets)</span>
+                </div>
+                {hasRealSheetId ? (
+                  <p className="text-emerald-300 leading-relaxed">
+                    Aktif! Sebelum login, Blogspot otomatis mengecek NIS di <b>Google Sheets</b>. Pastikan akses Sheet diatur ke <b>Siapa saja yang memiliki link &rarr; Pelihat</b>.
+                  </p>
+                ) : (
+                  <p className="text-amber-300 leading-relaxed">
+                    Link Google Sheets asli belum diisi di Dashboard Guru. Isi link Google Sheets agar siswa yang sudah submit tidak bisa login ulang dari perangkat lain.
+                  </p>
+                )}
+              </div>
             </div>
-          ) : (
-            <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl mb-6 text-xs text-amber-300 space-y-1">
-              <p className="font-bold text-amber-400">
-                ℹ️ Soal Google Form Belum Ditarik untuk Ujian Ini
-              </p>
-              <p>
-                Buka <b>Dashboard Guru &rarr; Pengaturan &amp; Google Form</b>, tempel tautan Google Form asli Anda lalu klik tombol <b>&quot;Ambil Soal dari Google Form&quot;</b> agar seluruh soal asli otomatis masuk ke skrip Blogspot dan jawaban siswa terkirim langsung ke Google Sheets.
-              </p>
-            </div>
-          )
+          </div>
         )}
 
         {/* Troubleshooting Box for Refused to Connect */}

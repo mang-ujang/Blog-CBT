@@ -111,9 +111,285 @@ function isTrustedImageUrl(raw: string): boolean {
   }
 }
 
-async function fetchGoogleFormHtml(startUrl: URL): Promise<{ html: string; finalUrl: URL }> {
+const MAX_INLINE_IMAGE_BYTES = 1_500_000;
+const MAX_TOTAL_INLINE_BYTES = 6_500_000;
+const MAX_SHEET_CSV_BYTES = 5 * 1024 * 1024;
+
+function normalizeDriveImageUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'https:') return rawUrl.trim();
+    const host = u.hostname.toLowerCase();
+    if (host === 'drive.google.com') {
+      const fileMatch = u.pathname.match(/^\/file\/d\/([a-zA-Z0-9_-]{10,120})(?:\/|$)/);
+      const idParam = u.searchParams.get('id');
+      const fileId = fileMatch?.[1] || (idParam && /^[a-zA-Z0-9_-]{10,120}$/.test(idParam) ? idParam : '');
+      if (fileId) {
+        return `https://drive.google.com/thumbnail?id=${fileId}&sz=w1000`;
+      }
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return rawUrl.trim();
+}
+
+function detectImageMimeFromBytes(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF: GIF87a or GIF89a
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return 'image/gif';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  // BMP: BM
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  // AVIF: ....ftypavif or ....ftypavis
+  const ftyp = buf.subarray(4, 12).toString('ascii');
+  if (ftyp === 'ftypavif' || ftyp === 'ftypavis') {
+    return 'image/avif';
+  }
+  return null;
+}
+
+async function downloadTrustedImage(
+  rawUrl: string,
+  maxBytes: number,
+  cookieHeader?: string
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const normalized = normalizeDriveImageUrl(rawUrl);
+  if (!isTrustedImageUrl(normalized)) return null;
+
+  let currentUrl = normalized;
+  let upstreamResp: globalThis.Response | null = null;
+
+  for (let hop = 0; hop <= 4; hop++) {
+    const headers: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      Referer: 'https://docs.google.com/',
+    };
+    if (cookieHeader) {
+      headers.Cookie = cookieHeader;
+    }
+
+    const resp = await fetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12000),
+      headers,
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) return null;
+      const resolved = new URL(loc, currentUrl).toString();
+      if (!isTrustedImageUrl(resolved)) return null;
+      currentUrl = resolved;
+      continue;
+    }
+
+    upstreamResp = resp;
+    break;
+  }
+
+  if (!upstreamResp || !upstreamResp.ok) return null;
+
+  const declaredLength = Number(upstreamResp.headers.get('content-length') || '0');
+  if (declaredLength > maxBytes) return null;
+
+  const buf = Buffer.from(await upstreamResp.arrayBuffer());
+  if (buf.byteLength === 0 || buf.byteLength > maxBytes) return null;
+
+  const magicMime = detectImageMimeFromBytes(buf);
+  const headerMime = (upstreamResp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+
+  const resolvedMime =
+    magicMime ||
+    (ALLOWED_IMAGE_MIME_TYPES.has(headerMime) ? headerMime : null);
+
+  if (!resolvedMime) return null;
+  return { buffer: buf, mimeType: resolvedMime };
+}
+
+function extractGoogleSheetId(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password || parsed.port) return null;
+    if (parsed.hostname.toLowerCase() !== 'docs.google.com') return null;
+    const match = parsed.pathname.match(/^\/spreadsheets\/d\/([a-zA-Z0-9_-]{20,120})(?:\/|$)/);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseCsvRows(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i++) {
+    const ch = csvText[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (csvText[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (csvText[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+function normalizeIdentifier(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function isNisHeader(header: string): boolean {
+  const h = normalizeIdentifier(header);
+  return /\b(nis|nisn|nomor\s*induk|no\.?\s*(induk|absen|peserta|ujian))\b/.test(h);
+}
+
+async function fetchGoogleSheetCsv(sheetId: string): Promise<{ ok: boolean; status: number; csv?: string; reason?: string }> {
+  let currentUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv`;
+  const allowedSheetHosts = new Set(['docs.google.com']);
+
+  for (let hop = 0; hop <= 4; hop++) {
+    const resp = await fetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/csv,text/plain;q=0.9,*/*;q=0.8',
+      },
+    });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) return { ok: false, status: resp.status, reason: 'Pengalihan Google Sheets tidak valid.' };
+      const next = new URL(loc, currentUrl);
+      const nextHost = next.hostname.toLowerCase();
+      if (nextHost === 'accounts.google.com') {
+        return {
+          ok: false,
+          status: 401,
+          reason:
+            'Google Sheets masih bersifat privat. Buka Google Sheets -> Bagikan -> Akses umum -> pilih "Siapa saja yang memiliki link" (Pelihat).',
+        };
+      }
+      if (
+        next.protocol !== 'https:' ||
+        next.username ||
+        next.password ||
+        next.port ||
+        (!allowedSheetHosts.has(nextHost) && !nextHost.endsWith('.googleusercontent.com'))
+      ) {
+        return { ok: false, status: 403, reason: 'Tujuan pengalihan Google Sheets tidak diizinkan.' };
+      }
+      currentUrl = next.toString();
+      continue;
+    }
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        reason:
+          resp.status === 401 || resp.status === 403
+            ? 'Google Sheets belum diatur ke akses "Siapa saja yang memiliki link (Pelihat)".'
+            : `Gagal membaca Google Sheets (HTTP ${resp.status}).`,
+      };
+    }
+
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    const text = await resp.text();
+    if (text.length > MAX_SHEET_CSV_BYTES) {
+      return { ok: false, status: 413, reason: 'Ukuran Google Sheets terlalu besar.' };
+    }
+    if (ct.includes('text/html') || text.trimStart().startsWith('<!DOCTYPE') || text.trimStart().startsWith('<html')) {
+      return {
+        ok: false,
+        status: 401,
+        reason:
+          'Google Sheets memerlukan login Google. Ubah akses Bagikan menjadi "Siapa saja yang memiliki link -> Pelihat".',
+      };
+    }
+
+    return { ok: true, status: 200, csv: text };
+  }
+
+  return { ok: false, status: 502, reason: 'Terlalu banyak pengalihan saat membaca Google Sheets.' };
+}
+
+async function fetchGoogleFormHtml(startUrl: URL): Promise<{ html: string; finalUrl: URL; cookies: string }> {
   let currentUrl = normalizeInitialFormUrl(startUrl);
   const maxRedirects = 6;
+  const collectedCookies: string[] = [];
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const response = await fetch(currentUrl.toString(), {
@@ -127,6 +403,17 @@ async function fetchGoogleFormHtml(startUrl: URL): Promise<{ html: string; final
         'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
       },
     });
+
+    const headersWithSetCookie = response.headers as Headers & { getSetCookie?: () => string[] };
+    const rawSetCookies = headersWithSetCookie.getSetCookie
+      ? headersWithSetCookie.getSetCookie()
+      : response.headers.get('set-cookie')
+      ? [response.headers.get('set-cookie') as string]
+      : [];
+    for (const sc of rawSetCookies) {
+      const pair = sc.split(';')[0]?.trim();
+      if (pair) collectedCookies.push(pair);
+    }
 
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location');
@@ -164,7 +451,7 @@ async function fetchGoogleFormHtml(startUrl: URL): Promise<{ html: string; final
       throw new Error('Ukuran halaman Google Form terlalu besar untuk diproses.');
     }
 
-    return { html, finalUrl: currentUrl };
+    return { html, finalUrl: currentUrl, cookies: collectedCookies.join('; ') };
   }
 
   throw new Error('Terlalu banyak pengalihan saat membuka tautan Google Form.');
@@ -591,7 +878,7 @@ async function startServer() {
 
   app.use(express.json({ limit: '1mb' }));
 
-  // API: Fetch & parse questions from a public Google Form URL
+  // API: Fetch & parse questions from a public Google Form URL + embed images as Base64 for Blogspot reliability
   app.post('/api/google-form/fetch', async (req: Request, res: Response) => {
     try {
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
@@ -601,13 +888,170 @@ async function startServer() {
       }
 
       const validatedUrl = validateAllowedFormUrl(rawUrl);
-      const { html, finalUrl } = await fetchGoogleFormHtml(validatedUrl);
+      const { html, finalUrl, cookies } = await fetchGoogleFormHtml(validatedUrl);
       const parsed = parseGoogleFormHtml(html, finalUrl);
 
-      res.json(parsed);
+      // Download extracted Google Form images on the server right now and inline as Base64 Data URIs
+      // so images NEVER expire or fail with HTTP 403 on Blogspot!
+      let totalInlinedBytes = 0;
+      let inlinedImageCount = 0;
+      let failedInlineCount = 0;
+
+      for (const q of parsed.questions) {
+        if (!q.imageUrl || !q.imageUrl.startsWith('https://')) continue;
+        if (totalInlinedBytes >= MAX_TOTAL_INLINE_BYTES) {
+          failedInlineCount++;
+          continue;
+        }
+        try {
+          const remainingBudget = Math.min(MAX_INLINE_IMAGE_BYTES, MAX_TOTAL_INLINE_BYTES - totalInlinedBytes);
+          const downloaded = await downloadTrustedImage(q.imageUrl, remainingBudget, cookies);
+          if (downloaded) {
+            q.imageUrl = `data:${downloaded.mimeType};base64,${downloaded.buffer.toString('base64')}`;
+            totalInlinedBytes += downloaded.buffer.byteLength;
+            inlinedImageCount++;
+          } else {
+            failedInlineCount++;
+          }
+        } catch {
+          failedInlineCount++;
+        }
+      }
+
+      if (failedInlineCount > 0) {
+        parsed.warnings.push(
+          `${failedInlineCount} gambar soal tidak dapat disematkan otomatis (mungkin berukuran besar atau dilindungi sesi Google). Anda bisa mengunggah gambar tersebut secara manual lewat tombol "Unggah Gambar" di tab Butir Soal agar pasti tampil di Blogspot.`
+        );
+      }
+
+      res.json({
+        ...parsed,
+        inlinedImageCount,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal mengambil soal dari Google Form.';
       res.status(400).json({ error: message });
+    }
+  });
+
+  // API: Convert a trusted Google/Drive image URL into an embedded Base64 Data URI for Blogspot
+  app.post('/api/google-form/inline-image', async (req: Request, res: Response) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl) {
+        res.status(400).json({ error: 'URL gambar wajib diisi.' });
+        return;
+      }
+
+      const downloaded = await downloadTrustedImage(rawUrl, MAX_INLINE_IMAGE_BYTES);
+      if (!downloaded) {
+        res.status(400).json({
+          error:
+            'Gambar tidak dapat diunduh dari URL tersebut. Pastikan URL berasal dari Google Form/Google Drive publik (maksimal 1,5 MB) atau gunakan tombol Unggah Gambar.',
+        });
+        return;
+      }
+
+      res.json({
+        dataUri: `data:${downloaded.mimeType};base64,${downloaded.buffer.toString('base64')}`,
+        bytes: downloaded.buffer.byteLength,
+      });
+    } catch {
+      res.status(502).json({ error: 'Gagal menyematkan gambar.' });
+    }
+  });
+
+  // API: Check if a student NIS is already recorded in Google Sheets (prevents taking exam more than 1x)
+  app.post('/api/google-sheet/check-submission', async (req: Request, res: Response) => {
+    try {
+      const sheetUrl = typeof req.body?.sheetUrl === 'string' ? req.body.sheetUrl.trim() : '';
+      const rawNis = typeof req.body?.nis === 'string' ? req.body.nis.trim() : '';
+
+      const sheetId = extractGoogleSheetId(sheetUrl);
+      if (!sheetId) {
+        res.json({
+          checked: false,
+          accessible: false,
+          alreadySubmitted: false,
+          rowCount: 0,
+          message: 'URL Google Sheets belum diisi dengan tautan Google Sheets asli.',
+        });
+        return;
+      }
+
+      const fetched = await fetchGoogleSheetCsv(sheetId);
+      if (!fetched.ok || fetched.csv === undefined) {
+        res.json({
+          checked: false,
+          accessible: false,
+          alreadySubmitted: false,
+          rowCount: 0,
+          message: fetched.reason || 'Google Sheets tidak dapat diakses.',
+        });
+        return;
+      }
+
+      const rows = parseCsvRows(fetched.csv).filter(r => r.some(cell => cell.trim() !== ''));
+      const headers = rows[0] || [];
+      const dataRows = rows.slice(1);
+      const nisColIndices: number[] = [];
+      headers.forEach((h, idx) => {
+        if (isNisHeader(h)) nisColIndices.push(idx);
+      });
+
+      if (!rawNis) {
+        res.json({
+          checked: true,
+          accessible: true,
+          alreadySubmitted: false,
+          rowCount: dataRows.length,
+          nisColumnDetected: nisColIndices.length > 0,
+          message:
+            nisColIndices.length > 0
+              ? `Google Sheets terhubung (${dataRows.length} data jawaban tercatat, kolom NIS terdeteksi). Proteksi 1x ujian aktif lintas perangkat!`
+              : `Google Sheets terhubung (${dataRows.length} data jawaban tercatat). Sistem akan memindai NIS di seluruh kolom jawaban.`,
+        });
+        return;
+      }
+
+      const targetNis = normalizeIdentifier(rawNis);
+      const targetNumeric = /^\d+$/.test(targetNis) ? targetNis.replace(/^0+/, '') || '0' : null;
+      let alreadySubmitted = false;
+
+      for (const row of dataRows) {
+        const colsToCheck = nisColIndices.length > 0 ? nisColIndices : row.map((_, idx) => idx).slice(1);
+        for (const colIdx of colsToCheck) {
+          const cellVal = normalizeIdentifier(row[colIdx] || '');
+          if (!cellVal) continue;
+          if (cellVal === targetNis) {
+            alreadySubmitted = true;
+            break;
+          }
+          if (targetNumeric && /^\d+$/.test(cellVal) && (cellVal.replace(/^0+/, '') || '0') === targetNumeric) {
+            alreadySubmitted = true;
+            break;
+          }
+        }
+        if (alreadySubmitted) break;
+      }
+
+      res.json({
+        checked: true,
+        accessible: true,
+        alreadySubmitted,
+        rowCount: dataRows.length,
+        message: alreadySubmitted
+          ? `NIS ${rawNis} sudah tercatat di Google Sheets / Google Form. Siswa hanya dapat mengikuti ujian 1 (satu) kali.`
+          : 'NIS belum tercatat di Google Sheets.',
+      });
+    } catch {
+      res.status(502).json({
+        checked: false,
+        accessible: false,
+        alreadySubmitted: false,
+        rowCount: 0,
+        message: 'Gagal memeriksa data Google Sheets.',
+      });
     }
   });
 
@@ -676,71 +1120,28 @@ async function startServer() {
   app.get('/api/google-form/image', async (req: Request, res: Response) => {
     try {
       const rawUrl = typeof req.query?.url === 'string' ? req.query.url.trim() : '';
-      if (!rawUrl || !isTrustedImageUrl(rawUrl)) {
+      if (!rawUrl) {
         res.status(400).json({ error: 'URL gambar tidak diizinkan.' });
         return;
       }
 
-      let currentUrl = rawUrl;
-      let upstreamResp: globalThis.Response | null = null;
-
-      for (let hop = 0; hop <= 3; hop++) {
-        const resp = await fetch(currentUrl, {
-          method: 'GET',
-          redirect: 'manual',
-          signal: AbortSignal.timeout(15000),
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          },
-        });
-
-        if (resp.status >= 300 && resp.status < 400) {
-          const loc = resp.headers.get('location');
-          if (!loc) {
-            res.status(502).json({ error: 'Pengalihan gambar tidak valid.' });
-            return;
-          }
-          const resolved = new URL(loc, currentUrl).toString();
-          if (!isTrustedImageUrl(resolved)) {
-            res.status(403).json({ error: 'Tujuan pengalihan gambar tidak diizinkan.' });
-            return;
-          }
-          currentUrl = resolved;
-          continue;
-        }
-
-        upstreamResp = resp;
-        break;
+      const normalized = normalizeDriveImageUrl(rawUrl);
+      if (!isTrustedImageUrl(normalized)) {
+        res.status(400).json({ error: 'URL gambar tidak diizinkan.' });
+        return;
       }
 
-      if (!upstreamResp || !upstreamResp.ok) {
+      const downloaded = await downloadTrustedImage(normalized, MAX_PROXIED_IMAGE_BYTES);
+      if (!downloaded) {
         res.status(502).json({ error: 'Gagal memuat gambar dari Google Form.' });
         return;
       }
 
-      const rawContentType = upstreamResp.headers.get('content-type') || 'image/jpeg';
-      const contentType = rawContentType.split(';')[0].trim().toLowerCase();
-      const finalContentType = ALLOWED_IMAGE_MIME_TYPES.has(contentType) ? contentType : 'image/jpeg';
-
-      const declaredLength = Number(upstreamResp.headers.get('content-length') || '0');
-      if (declaredLength > MAX_PROXIED_IMAGE_BYTES) {
-        res.status(413).json({ error: 'Ukuran gambar terlalu besar.' });
-        return;
-      }
-
-      const arrayBuf = await upstreamResp.arrayBuffer();
-      if (arrayBuf.byteLength > MAX_PROXIED_IMAGE_BYTES) {
-        res.status(413).json({ error: 'Ukuran gambar melebihi batas maksimal.' });
-        return;
-      }
-
-      res.setHeader('Content-Type', finalContentType);
+      res.setHeader('Content-Type', downloaded.mimeType);
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'");
-      res.send(Buffer.from(arrayBuf));
+      res.send(downloaded.buffer);
     } catch {
       res.status(502).json({ error: 'Gagal memproses permintaan gambar.' });
     }

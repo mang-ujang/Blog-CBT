@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
 import { Exam, Question } from '../types';
-import { fetchQuestionsFromGoogleForm, getDisplayImageUrl } from '../utils/googleFormApi';
-import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X } from 'lucide-react';
+import {
+  checkStudentSubmissionInGoogleSheet,
+  fetchQuestionsFromGoogleForm,
+  getDisplayImageUrl,
+  inlineQuestionImage,
+  normalizeDriveImageUrl,
+} from '../utils/googleFormApi';
+import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X, ShieldCheck } from 'lucide-react';
 
 interface TeacherDashboardProps {
   exams: Exam[];
@@ -25,6 +31,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [fetchSuccess, setFetchSuccess] = useState<string | null>(null);
   const [fetchWarnings, setFetchWarnings] = useState<string[]>([]);
   const [imageUploadError, setImageUploadError] = useState<string | null>(null);
+  const [inliningIndex, setInliningIndex] = useState<number | null>(null);
+  const [isTestingSheet, setIsTestingSheet] = useState<boolean>(false);
+  const [sheetCheckBanner, setSheetCheckBanner] = useState<{ ok: boolean; message: string } | null>(null);
   const [saveBanner, setSaveBanner] = useState<string | null>(null);
 
   const handleNewExam = () => {
@@ -122,8 +131,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           ? ` Kolom identitas terdeteksi & dipetakan otomatis: ${mappedIdentity.join(', ')}.`
           : '';
       const imageInfo =
-        data.imageCount && data.imageCount > 0
-          ? ` (${data.imageCount} gambar soal berhasil diimpor)`
+        data.inlinedImageCount && data.inlinedImageCount > 0
+          ? ` (${data.inlinedImageCount} gambar soal disematkan permanen agar pasti tampil di Blogspot)`
+          : data.imageCount && data.imageCount > 0
+          ? ` (${data.imageCount} gambar soal terdeteksi)`
           : '';
 
       if (data.warnings && data.warnings.length > 0) {
@@ -137,6 +148,37 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       setFetchError(err instanceof Error ? err.message : 'Gagal mengambil soal dari Google Form.');
     } finally {
       setIsFetchingForm(false);
+    }
+  };
+
+  const handleTestGoogleSheet = async () => {
+    if (!currentExam) return;
+    setIsTestingSheet(true);
+    setSheetCheckBanner(null);
+    try {
+      const result = await checkStudentSubmissionInGoogleSheet(currentExam.googleSheetUrl);
+      setSheetCheckBanner({ ok: result.accessible, message: result.message });
+    } catch {
+      setSheetCheckBanner({ ok: false, message: 'Gagal memeriksa koneksi Google Sheets.' });
+    } finally {
+      setIsTestingSheet(false);
+    }
+  };
+
+  const handleInlineImageUrl = async (index: number, rawUrl: string) => {
+    if (!currentExam) return;
+    setImageUploadError(null);
+    setInliningIndex(index);
+    try {
+      const dataUri = await inlineQuestionImage(rawUrl);
+      const target = currentExam.questions[index];
+      if (target) {
+        updateQuestion(index, { ...target, imageUrl: dataUri });
+      }
+    } catch (err) {
+      setImageUploadError(err instanceof Error ? err.message : 'Gagal menyematkan gambar.');
+    } finally {
+      setInliningIndex(null);
     }
   };
 
@@ -156,6 +198,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setFetchSuccess(null);
     setFetchWarnings([]);
     setImageUploadError(null);
+    setSheetCheckBanner(null);
     setSaveBanner(null);
     setIsEditing(false);
   };
@@ -516,15 +559,56 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         )}
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
-                          URL Google Sheets (Database Jawaban Siswa)
+                        <label className="block text-xs font-semibold text-slate-300 uppercase mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <span>URL Google Sheets (Database Jawaban &amp; Proteksi Ujian 1x)</span>
+                          <span className="text-emerald-400 font-normal lowercase text-xs">
+                            Atur Bagikan Sheet: Siapa saja yang memiliki link → Pelihat
+                          </span>
                         </label>
-                        <input
-                          type="text"
-                          value={currentExam.googleSheetUrl}
-                          onChange={e => setCurrentExam({ ...currentExam, googleSheetUrl: e.target.value })}
-                          className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
-                        />
+                        <div className="flex flex-col sm:flex-row gap-2.5">
+                          <input
+                            type="text"
+                            value={currentExam.googleSheetUrl}
+                            onChange={e => {
+                              setSheetCheckBanner(null);
+                              setCurrentExam({ ...currentExam, googleSheetUrl: e.target.value });
+                            }}
+                            placeholder="https://docs.google.com/spreadsheets/d/1.../edit"
+                            className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-blue-500"
+                          />
+                          <button
+                            type="button"
+                            disabled={isTestingSheet}
+                            onClick={handleTestGoogleSheet}
+                            className="flex items-center justify-center space-x-1.5 bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 font-semibold px-4 py-2.5 rounded-xl text-xs transition-all whitespace-nowrap"
+                          >
+                            {isTestingSheet ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                                <span>Memeriksa...</span>
+                              </>
+                            ) : (
+                              <>
+                                <ShieldCheck className="w-4 h-4" />
+                                <span>Tes Proteksi 1x Submit</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        {sheetCheckBanner && (
+                          <div className={`mt-2.5 text-xs p-3 rounded-xl border flex items-start gap-2 ${
+                            sheetCheckBanner.ok
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                          }`}>
+                            {sheetCheckBanner.ok ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                            )}
+                            <span>{sheetCheckBanner.message}</span>
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -608,9 +692,31 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       </div>
                     )}
 
+                    {(() => {
+                      const mcQuestions = currentExam.questions.filter(q => q.options.length > 0 && q.type !== 'checkbox');
+                      const keyedCount = mcQuestions.filter(q => q.correctAnswer >= 0).length;
+                      if (mcQuestions.length === 0) return null;
+                      return (
+                        <div className={`text-xs p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                          keyedCount === mcQuestions.length
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                            : 'bg-blue-500/10 border-blue-500/30 text-blue-200'
+                        }`}>
+                          <span>
+                            <b>Kunci Jawaban Pilihan Ganda: {keyedCount} / {mcQuestions.length} soal ditandai.</b>{' '}
+                            {keyedCount < mcQuestions.length
+                              ? 'Klik bulatan di samping opsi yang benar agar halaman setelah Submit langsung menampilkan Nilai Akhir dan jumlah jawaban benar (misal: 8 benar dari 10 soal).'
+                              : 'Halaman setelah Submit akan langsung menampilkan Nilai Akhir dan jumlah jawaban benar siswa.'}
+                          </span>
+                        </div>
+                      );
+                    })()}
+
                     <div className="space-y-4">
                       {currentExam.questions.map((q, idx) => {
                         const displayImageSrc = getDisplayImageUrl(q.imageUrl);
+                        const isEmbeddedDataUri = Boolean(q.imageUrl?.startsWith('data:image/'));
+                        const isExternalUrl = Boolean(q.imageUrl?.startsWith('https://'));
                         return (
                         <div key={q.id} className="bg-slate-950 border border-slate-800 p-5 rounded-xl space-y-4">
                           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -636,6 +742,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                   {q.entryId}
                                 </span>
                               )}
+                              {q.options.length > 0 && q.type !== 'checkbox' && (
+                                <span className={`text-[11px] px-2 py-0.5 rounded font-medium ${
+                                  q.correctAnswer >= 0
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-amber-500/15 text-amber-300'
+                                }`}>
+                                  {q.correctAnswer >= 0
+                                    ? `Kunci: ${String.fromCharCode(65 + q.correctAnswer)}`
+                                    : 'Pilih Kunci Jawaban'}
+                                </span>
+                              )}
                             </div>
                             <button
                               onClick={() => deleteQuestion(idx)}
@@ -646,20 +763,31 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           </div>
 
                           {displayImageSrc && (
-                            <div className="relative rounded-lg overflow-hidden border border-slate-800 bg-slate-900/60 p-2.5 max-w-md">
+                            <div className="relative rounded-lg overflow-hidden border border-slate-800 bg-slate-900/60 p-2.5 max-w-md space-y-2">
                               <img
                                 src={displayImageSrc}
                                 alt={`Gambar Soal ${idx + 1}`}
                                 referrerPolicy="no-referrer"
                                 className="max-h-52 w-auto object-contain rounded"
                               />
-                              <button
-                                type="button"
-                                onClick={() => updateQuestion(idx, { ...q, imageUrl: undefined })}
-                                className="mt-2 inline-flex items-center gap-1 text-[11px] text-red-400 hover:text-red-300"
-                              >
-                                <X className="w-3 h-3" /> Hapus Gambar
-                              </button>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                {isEmbeddedDataUri ? (
+                                  <span className="text-[11px] text-emerald-400 font-medium">
+                                    ✓ Gambar tersemat permanen (pasti tampil di Blogspot)
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] text-amber-300">
+                                    Link eksternal — klik &quot;Sematkan ke Blogspot&quot; agar tidak pernah gagal muat
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => updateQuestion(idx, { ...q, imageUrl: undefined })}
+                                  className="inline-flex items-center gap-1 text-[11px] text-red-400 hover:text-red-300"
+                                >
+                                  <X className="w-3 h-3" /> Hapus Gambar
+                                </button>
+                              </div>
                             </div>
                           )}
 
@@ -667,10 +795,31 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                             <input
                               type="text"
                               value={q.imageUrl && !q.imageUrl.startsWith('data:') ? q.imageUrl : ''}
-                              onChange={e => updateQuestion(idx, { ...q, imageUrl: e.target.value.trim() || undefined })}
+                              onChange={e => {
+                                const raw = e.target.value.trim();
+                                updateQuestion(idx, {
+                                  ...q,
+                                  imageUrl: raw ? normalizeDriveImageUrl(raw) : undefined,
+                                });
+                              }}
                               className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-slate-300 text-xs font-mono focus:outline-none focus:border-blue-500"
-                              placeholder={q.imageUrl?.startsWith('data:') ? 'Gambar lokal terunggah (klik Hapus Gambar untuk mengganti)' : 'Tempel URL gambar soal (https://...) atau unggah gambar di kanan'}
+                              placeholder={isEmbeddedDataUri ? 'Gambar sudah tersemat permanen di skrip Blogspot (klik Hapus Gambar untuk mengganti)' : 'Tempel URL gambar / link Google Drive (https://...) atau unggah gambar'}
                             />
+                            {isExternalUrl && q.imageUrl && (
+                              <button
+                                type="button"
+                                disabled={inliningIndex === idx}
+                                onClick={() => void handleInlineImageUrl(idx, q.imageUrl!)}
+                                className="inline-flex items-center justify-center gap-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap"
+                              >
+                                {inliningIndex === idx ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <DownloadCloud className="w-3.5 h-3.5" />
+                                )}
+                                <span>Sematkan ke Blogspot</span>
+                              </button>
+                            )}
                             <label className="inline-flex items-center justify-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap">
                               <ImagePlus className="w-3.5 h-3.5 text-blue-400" />
                               <span>Unggah Gambar</span>
