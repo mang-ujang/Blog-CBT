@@ -1,0 +1,1150 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { AnswerValue, Exam, Question, StudentSubmission } from '../types';
+import { shuffleQuestionsForStudent, getStudentPacketCode } from '../utils/shuffle';
+import {
+  fetchQuestionsFromGoogleForm,
+  getDisplayImageUrl,
+  isPlaceholderGoogleFormUrl,
+  submitAnswersToGoogleForm,
+} from '../utils/googleFormApi';
+import { Key, Clock, ShieldAlert, CheckCircle2, AlertTriangle, Monitor, Play, Award, LogOut, ChevronLeft, ChevronRight, Shuffle, Loader2, Maximize2 } from 'lucide-react';
+
+interface StudentPortalProps {
+  exams: Exam[];
+  selectedExamForSim?: Exam | null;
+  onUpdateExam?: (exam: Exam) => void;
+}
+
+export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExamForSim, onUpdateExam }) => {
+  const [selectedExamId, setSelectedExamId] = useState<string>(selectedExamForSim?.id || exams[0]?.id || '');
+  const currentExam = exams.find(e => e.id === selectedExamId) || exams[0];
+
+  const [studentName, setStudentName] = useState<string>('');
+  const [studentId, setStudentId] = useState<string>('');
+  const [studentClass, setStudentClass] = useState<string>('');
+  const [enteredToken, setEnteredToken] = useState<string>('');
+  const [isExamStarted, setIsExamStarted] = useState<boolean>(false);
+  const [isFinished, setIsFinished] = useState<boolean>(false);
+  const [isExited, setIsExited] = useState<boolean>(false);
+
+  // Shuffled questions state unique per student session
+  const [shuffledQuestions, setShuffledQuestions] = useState<Question[]>([]);
+  const [currentQuestionIndex, setCurrentQuestionIndex] = useState<number>(0);
+  const [packetCode, setPacketCode] = useState<string>('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [isLoadingForm, setIsLoadingForm] = useState<boolean>(false);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [showSubmitModal, setShowSubmitModal] = useState<boolean>(false);
+  const [autoSubmitReason, setAutoSubmitReason] = useState<string | null>(null);
+
+  // Track submitted students (1 submission per NIS per Exam)
+  const [submittedRegistry, setSubmittedRegistry] = useState<Record<string, boolean>>({});
+
+  // Timer & Anti cheat state
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(currentExam ? currentExam.durationMinutes * 60 : 3600);
+  const [tabSwitches, setTabSwitches] = useState<number>(0);
+  const [showWarningBanner, setShowWarningBanner] = useState<boolean>(false);
+  const [isFullscreenActive, setIsFullscreenActive] = useState<boolean>(false);
+  const [needsFullscreenResume, setNeedsFullscreenResume] = useState<boolean>(false);
+  const [answers, setAnswers] = useState<Record<string, AnswerValue>>({});
+  const [submissionResult, setSubmissionResult] = useState<StudentSubmission | null>(null);
+  const lastViolationTimeRef = useRef<number>(0);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+
+  // Refs to ensure auto-submit callbacks always read latest answers & state
+  const latestStateRef = useRef({
+    answers,
+    shuffledQuestions,
+    remainingSeconds,
+    tabSwitches,
+    studentName,
+    studentId,
+    studentClass,
+    currentExam,
+  });
+  latestStateRef.current = {
+    answers,
+    shuffledQuestions,
+    remainingSeconds,
+    tabSwitches,
+    studentName,
+    studentId,
+    studentClass,
+    currentExam,
+  };
+
+  useEffect(() => {
+    if (selectedExamForSim?.id) {
+      setSelectedExamId(selectedExamForSim.id);
+    }
+  }, [selectedExamForSim]);
+
+  useEffect(() => {
+    if (currentExam && !isExamStarted) {
+      setRemainingSeconds(currentExam.durationMinutes * 60);
+    }
+  }, [selectedExamId, currentExam, isExamStarted]);
+
+  const requestScreenWakeLock = () => {
+    if (currentExam?.antiCheat.keepAwake && 'wakeLock' in navigator) {
+      const nav = navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+      };
+      nav.wakeLock?.request('screen').then(sentinel => {
+        wakeLockRef.current = sentinel;
+      }).catch(() => {});
+    }
+  };
+
+  const enterFullscreenAndWakeLock = () => {
+    const docEl = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void>;
+    };
+    const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+    if (req) {
+      Promise.resolve(req.call(docEl))
+        .then(() => {
+          setIsFullscreenActive(true);
+          setNeedsFullscreenResume(false);
+        })
+        .catch(() => {
+          setNeedsFullscreenResume(false);
+        });
+    } else {
+      setNeedsFullscreenResume(false);
+    }
+    requestScreenWakeLock();
+  };
+
+  // Active anti-cheat protection (right-click, copy/paste, wake lock)
+  useEffect(() => {
+    if (!isExamStarted || isFinished || isExited || !currentExam) return;
+
+    const preventContext = (e: MouseEvent) => e.preventDefault();
+    const preventCopy = (e: ClipboardEvent) => e.preventDefault();
+
+    if (currentExam.antiCheat.blockRightClick) {
+      document.addEventListener('contextmenu', preventContext);
+    }
+    if (currentExam.antiCheat.blockCopyPaste) {
+      document.addEventListener('copy', preventCopy);
+      document.addEventListener('paste', preventCopy);
+      document.addEventListener('cut', preventCopy);
+    }
+    requestScreenWakeLock();
+
+    return () => {
+      document.removeEventListener('contextmenu', preventContext);
+      document.removeEventListener('copy', preventCopy);
+      document.removeEventListener('paste', preventCopy);
+      document.removeEventListener('cut', preventCopy);
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+    };
+  }, [isExamStarted, isFinished, isExited, currentExam]);
+
+  // Timer interval
+  useEffect(() => {
+    let interval: ReturnType<typeof setInterval> | null = null;
+    if (isExamStarted && !isFinished && !isExited) {
+      interval = setInterval(() => {
+        setRemainingSeconds(prev => {
+          if (prev <= 1) {
+            if (interval) clearInterval(interval);
+            handleAutoSubmit('Waktu ujian telah habis. Jawaban Anda otomatis dikumpulkan.');
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    }
+    return () => {
+      if (interval) clearInterval(interval);
+    };
+  }, [isExamStarted, isFinished, isExited]);
+
+  // Anti-cheat tab/window switch & fullscreen recovery listeners
+  useEffect(() => {
+    if (!isExamStarted || isFinished || isExited || !currentExam) return;
+
+    let blurTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const recordViolation = () => {
+      if (!currentExam.antiCheat.detectTabSwitch) return;
+      const now = Date.now();
+      if (now - lastViolationTimeRef.current < 1500) return;
+      lastViolationTimeRef.current = now;
+
+      setTabSwitches(prev => {
+        const nextCount = prev + 1;
+        setShowWarningBanner(true);
+        const maxAllowed = Math.min(3, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3));
+        if (nextCount >= maxAllowed) {
+          handleAutoSubmit(
+            `Ujian dihentikan otomatis karena terdeteksi membuka tab atau window lain sebanyak ${maxAllowed} kali.`
+          );
+        }
+        return nextCount;
+      });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        recordViolation();
+      } else {
+        requestScreenWakeLock();
+        const currentlyFullscreen = Boolean(document.fullscreenElement);
+        setIsFullscreenActive(currentlyFullscreen);
+        if (currentExam.antiCheat.fullscreen && !currentlyFullscreen) {
+          setNeedsFullscreenResume(true);
+        }
+      }
+    };
+
+    const handleWindowBlur = () => {
+      if (blurTimer) clearTimeout(blurTimer);
+      blurTimer = setTimeout(() => {
+        if (!document.hasFocus()) {
+          recordViolation();
+        }
+      }, 150);
+    };
+
+    const handleFullscreenChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreenActive(active);
+      if (!active && currentExam.antiCheat.fullscreen) {
+        setNeedsFullscreenResume(true);
+      } else if (active) {
+        setNeedsFullscreenResume(false);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+
+    return () => {
+      if (blurTimer) clearTimeout(blurTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+    };
+  }, [isExamStarted, isFinished, isExited, currentExam]);
+
+  const isQuestionAnswered = (q: Question, ansMap: Record<string, AnswerValue>): boolean => {
+    const val = ansMap[q.id];
+    if (val === undefined) return false;
+    if (Array.isArray(val)) return val.length > 0;
+    if (typeof val === 'string') return val.trim().length > 0;
+    return true;
+  };
+
+  const handleStartExam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+
+    if (!studentName.trim() || !studentId.trim() || !studentClass.trim()) {
+      setLoginError('Mohon lengkapi Nama Lengkap, NIS, dan Kelas terlebih dahulu.');
+      return;
+    }
+    if (enteredToken.trim().toUpperCase() !== currentExam.token.toUpperCase()) {
+      setLoginError('Token Ujian salah! Silakan periksa kembali token dari guru/pengawas.');
+      return;
+    }
+
+    // Check if this student already submitted this exam (1 submission limit)
+    const submissionKey = `${currentExam.id}_${studentId.trim().toLowerCase()}`;
+    if (submittedRegistry[submissionKey]) {
+      setLoginError(
+        `NIS ${studentId.trim()} (${studentName.trim()}) sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat submit 1 kali.`
+      );
+      return;
+    }
+
+    let examToUse = currentExam;
+
+    // Auto-fetch real Google Form questions if a real Google Form URL is configured and not yet synced
+    const hasRealGoogleFormUrl = !isPlaceholderGoogleFormUrl(currentExam.googleFormUrl);
+    const needsSync =
+      hasRealGoogleFormUrl &&
+      (currentExam.syncedFormUrl !== currentExam.googleFormUrl || !currentExam.formActionUrl);
+
+    if (needsSync) {
+      setIsLoadingForm(true);
+      try {
+        const fetched = await fetchQuestionsFromGoogleForm(currentExam.googleFormUrl);
+        examToUse = {
+          ...currentExam,
+          googleFormUrl: fetched.embedUrl,
+          formActionUrl: fetched.actionUrl,
+          sectionCount: fetched.sectionCount,
+          identityFields: fetched.identityFields,
+          syncedFormUrl: fetched.embedUrl,
+          lastSyncedAt: new Date().toISOString(),
+          questions: fetched.questions,
+        };
+        onUpdateExam?.(examToUse);
+      } catch (err) {
+        setIsLoadingForm(false);
+        setLoginError(
+          err instanceof Error
+            ? `Gagal memuat soal dari Google Form: ${err.message}`
+            : 'Gagal memuat soal dari Google Form.'
+        );
+        return;
+      } finally {
+        setIsLoadingForm(false);
+      }
+    }
+
+    // Deterministically shuffle questions uniquely per student NIS if enabled
+    const qList = examToUse.antiCheat.shuffleQuestions
+      ? shuffleQuestionsForStudent(examToUse.questions, examToUse.id, studentId)
+      : [...examToUse.questions];
+
+    setShuffledQuestions(qList);
+    setPacketCode(
+      examToUse.antiCheat.shuffleQuestions
+        ? getStudentPacketCode(examToUse.id, studentId)
+        : ''
+    );
+    setCurrentQuestionIndex(0);
+    setAnswers({});
+    setTabSwitches(0);
+    lastViolationTimeRef.current = 0;
+    setShowWarningBanner(false);
+    setNeedsFullscreenResume(false);
+    setShowSubmitModal(false);
+    setAutoSubmitReason(null);
+    setRemainingSeconds(examToUse.durationMinutes * 60);
+
+    // Request Fullscreen if enabled
+    if (examToUse.antiCheat.fullscreen && document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen()
+        .then(() => setIsFullscreenActive(true))
+        .catch(() => setIsFullscreenActive(false));
+    }
+
+    setIsExamStarted(true);
+  };
+
+  const handleAutoSubmit = (reason?: string) => {
+    if (reason) setAutoSubmitReason(reason);
+    void calculateScoreAndSubmit();
+  };
+
+  const calculateScoreAndSubmit = async () => {
+    const {
+      answers: latestAnswers,
+      shuffledQuestions: latestQuestions,
+      remainingSeconds: latestRemaining,
+      tabSwitches: latestSwitches,
+      studentName: latestName,
+      studentId: latestId,
+      studentClass: latestClass,
+      currentExam: latestExam,
+    } = latestStateRef.current;
+
+    if (!latestExam) return;
+
+    setIsSubmitting(true);
+
+    let correctCount = 0;
+    const totalQuestions = latestQuestions.length;
+    const answeredCount = latestQuestions.filter(q => isQuestionAnswered(q, latestAnswers)).length;
+    const gradedQuestions = latestQuestions.filter(q => q.correctAnswer >= 0);
+    const hasAnswerKeys = gradedQuestions.length > 0;
+
+    gradedQuestions.forEach(q => {
+      if (latestAnswers[q.id] === q.correctAnswer) {
+        correctCount++;
+      }
+    });
+
+    const score =
+      hasAnswerKeys && gradedQuestions.length > 0
+        ? Math.round((correctCount / gradedQuestions.length) * 100)
+        : 0;
+    const timeSpent = Math.max(0, latestExam.durationMinutes * 60 - latestRemaining);
+
+    let googleFormSubmitted: boolean | undefined;
+    let googleFormSubmitMessage: string | undefined;
+
+    if (latestExam.formActionUrl) {
+      try {
+        const res = await submitAnswersToGoogleForm(
+          latestExam,
+          { name: latestName, nis: latestId, className: latestClass },
+          latestQuestions,
+          latestAnswers
+        );
+        googleFormSubmitted = res.submitted;
+        googleFormSubmitMessage = res.message;
+      } catch {
+        googleFormSubmitted = false;
+        googleFormSubmitMessage = 'Gagal terhubung ke server pengiriman Google Form.';
+      }
+    }
+
+    const sub: StudentSubmission = {
+      id: 'sub-' + Date.now(),
+      examId: latestExam.id,
+      studentName: latestName,
+      studentId: latestId,
+      studentClass: latestClass,
+      score,
+      maxScore: 100,
+      percentage: score,
+      hasAnswerKeys,
+      answeredCount,
+      totalQuestions,
+      timeSpentSeconds: timeSpent,
+      tabSwitches: latestSwitches,
+      submittedAt: new Date().toISOString(),
+      answers: latestAnswers,
+      googleFormSubmitted,
+      googleFormSubmitMessage,
+    };
+
+    // Mark as submitted in registry (1 submission limit)
+    const submissionKey = `${latestExam.id}_${latestId.trim().toLowerCase()}`;
+    setSubmittedRegistry(prev => ({ ...prev, [submissionKey]: true }));
+
+    setIsSubmitting(false);
+    setShowSubmitModal(false);
+    setSubmissionResult(sub);
+    setIsFinished(true);
+  };
+
+  const formatTime = (secs: number) => {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+
+  if (isExited) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-20 text-center">
+        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-8 shadow-2xl space-y-6">
+          <div className="w-16 h-16 bg-blue-500/20 text-blue-400 rounded-full flex items-center justify-center mx-auto border border-blue-500/30">
+            <CheckCircle2 className="w-8 h-8" />
+          </div>
+          <div>
+            <h2 className="text-2xl font-bold text-white mb-2">Ujian Telah Ditutup</h2>
+            <p className="text-slate-400 text-sm">
+              Terima kasih telah mengikuti Ujian Sekolah. Jawaban Anda telah tersimpan dengan aman di sistem. Anda sekarang dapat menutup tab atau browser ini.
+            </p>
+          </div>
+          <button
+            onClick={() => {
+              setIsExited(false);
+              setIsExamStarted(false);
+              setIsFinished(false);
+              setStudentName('');
+              setStudentId('');
+              setStudentClass('');
+              setEnteredToken('');
+              setAnswers({});
+              setTabSwitches(0);
+            }}
+            className="bg-blue-600 hover:bg-blue-500 text-white font-medium px-6 py-2.5 rounded-xl text-sm transition-all shadow-lg"
+          >
+            Kembali ke Beranda Ujian
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (isFinished && submissionResult) {
+    const isPassed = !submissionResult.hasAnswerKeys || submissionResult.score >= currentExam.passingScore;
+    return (
+      <div className="max-w-3xl mx-auto px-4 py-12">
+        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-8 shadow-2xl text-center space-y-6">
+          <div className={`w-20 h-20 mx-auto rounded-full flex items-center justify-center ${isPassed ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'}`}>
+            <Award className="w-10 h-10" />
+          </div>
+
+          <div>
+            <h2 className="text-2xl font-bold text-white mb-1">Ujian Selesai &amp; Berhasil Disubmit!</h2>
+            <p className="text-slate-400 text-sm">Jawaban Anda hanya dapat dikirimkan 1 (satu) kali dan telah terekam di sistem.</p>
+            {submissionResult.googleFormSubmitMessage && (
+              <div className={`mt-3 text-xs px-4 py-2.5 rounded-xl inline-block border ${
+                submissionResult.googleFormSubmitted
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+              }`}>
+                {submissionResult.googleFormSubmitMessage}
+              </div>
+            )}
+            {autoSubmitReason && (
+              <div className="mt-3 bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs px-4 py-2.5 rounded-xl inline-block">
+                {autoSubmitReason}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4 py-4 border-y border-slate-800 text-left">
+            <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
+              <span className="text-xs text-slate-400 block mb-1">Nama Siswa</span>
+              <span className="font-bold text-white text-sm">{submissionResult.studentName}</span>
+            </div>
+            <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
+              <span className="text-xs text-slate-400 block mb-1">Nomor Induk (NIS)</span>
+              <span className="font-bold text-white text-sm">{submissionResult.studentId}</span>
+            </div>
+            <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
+              <span className="text-xs text-slate-400 block mb-1">
+                {submissionResult.hasAnswerKeys ? 'Nilai Akhir' : 'Soal Terjawab'}
+              </span>
+              {submissionResult.hasAnswerKeys ? (
+                <span className={`font-bold text-lg ${isPassed ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {submissionResult.score} <span className="text-xs text-slate-400">/ 100</span>
+                </span>
+              ) : (
+                <span className="font-bold text-emerald-400 text-sm">
+                  {submissionResult.answeredCount} / {submissionResult.totalQuestions} (Dinilai di Quiz)
+                </span>
+              )}
+            </div>
+            <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
+              <span className="text-xs text-slate-400 block mb-1">Pelanggaran Tab</span>
+              <span className="font-bold text-white text-sm">{submissionResult.tabSwitches} kali</span>
+            </div>
+          </div>
+
+          <div className="pt-4 flex flex-col sm:flex-row justify-center gap-4">
+            <button
+              onClick={() => setIsExited(true)}
+              className="flex items-center justify-center space-x-2 bg-red-600/20 hover:bg-red-600/30 text-red-400 border border-red-500/30 font-medium px-8 py-3 rounded-xl text-sm transition-all"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Keluar Ujian</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (isExamStarted) {
+    const maxAllowed = Math.min(3, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3));
+    const totalQuestions = shuffledQuestions.length;
+    const answeredCount = shuffledQuestions.filter(q => isQuestionAnswered(q, answers)).length;
+    const activeQuestion = shuffledQuestions[currentQuestionIndex];
+    const activeQuestionImageSrc = getDisplayImageUrl(activeQuestion?.imageUrl);
+    const isOneByOne = currentExam.antiCheat.oneQuestionPerPage !== false;
+    const isFirstQuestion = currentQuestionIndex === 0;
+    const isLastQuestion = currentQuestionIndex === totalQuestions - 1;
+
+    const renderQuestionAnswerControl = (q: Question) => {
+      const qType = q.type || (q.options.length > 0 ? 'multiple_choice' : 'short_answer');
+
+      if (qType === 'short_answer') {
+        const textVal = typeof answers[q.id] === 'string' ? (answers[q.id] as string) : '';
+        return (
+          <input
+            type="text"
+            value={textVal}
+            onChange={e => setAnswers({ ...answers, [q.id]: e.target.value })}
+            placeholder="Ketik jawaban singkat Anda di sini..."
+            className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500 select-text"
+          />
+        );
+      }
+
+      if (qType === 'paragraph') {
+        const textVal = typeof answers[q.id] === 'string' ? (answers[q.id] as string) : '';
+        return (
+          <textarea
+            rows={4}
+            value={textVal}
+            onChange={e => setAnswers({ ...answers, [q.id]: e.target.value })}
+            placeholder="Ketik jawaban uraian Anda di sini..."
+            className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500 select-text"
+          />
+        );
+      }
+
+      if (qType === 'checkbox') {
+        const selectedList = Array.isArray(answers[q.id]) ? (answers[q.id] as number[]) : [];
+        return (
+          <div className="grid grid-cols-1 gap-3">
+            {q.options.map((opt, optIdx) => {
+              const isChecked = selectedList.includes(optIdx);
+              return (
+                <label
+                  key={optIdx}
+                  className={`flex items-center space-x-3.5 p-4 rounded-xl border cursor-pointer transition-all ${
+                    isChecked
+                      ? 'bg-blue-600/20 border-blue-500 text-white font-medium shadow-md shadow-blue-600/10'
+                      : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:bg-slate-950 hover:border-slate-700'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={isChecked}
+                    onChange={() => {
+                      const next = isChecked
+                        ? selectedList.filter(i => i !== optIdx)
+                        : [...selectedList, optIdx];
+                      setAnswers({ ...answers, [q.id]: next });
+                    }}
+                    className="w-4 h-4 text-blue-600 rounded bg-slate-900 border-slate-700"
+                  />
+                  <span className={`w-7 h-7 rounded-lg text-xs flex items-center justify-center font-bold shrink-0 ${
+                    isChecked ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-400'
+                  }`}>
+                    {String.fromCharCode(65 + optIdx)}
+                  </span>
+                  <span className="text-sm sm:text-base">{opt}</span>
+                </label>
+              );
+            })}
+          </div>
+        );
+      }
+
+      return (
+        <div className="grid grid-cols-1 gap-3">
+          {q.options.map((opt, optIdx) => {
+            const isSelected = answers[q.id] === optIdx;
+            return (
+              <label
+                key={optIdx}
+                className={`flex items-center space-x-3.5 p-4 rounded-xl border cursor-pointer transition-all ${
+                  isSelected
+                    ? 'bg-blue-600/20 border-blue-500 text-white font-medium shadow-md shadow-blue-600/10'
+                    : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:bg-slate-950 hover:border-slate-700'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name={`question-${q.id}`}
+                  checked={isSelected}
+                  onChange={() => setAnswers({ ...answers, [q.id]: optIdx })}
+                  className="w-4 h-4 text-blue-600 bg-slate-900 border-slate-700"
+                />
+                <span className={`w-7 h-7 rounded-lg text-xs flex items-center justify-center font-bold shrink-0 ${
+                  isSelected ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-400'
+                }`}>
+                  {String.fromCharCode(65 + optIdx)}
+                </span>
+                <span className="text-sm sm:text-base">{opt}</span>
+              </label>
+            );
+          })}
+        </div>
+      );
+    };
+
+    return (
+      <div className="min-h-[100dvh] bg-slate-950 text-white flex flex-col select-none">
+        {/* Top CBT Bar */}
+        <header className="bg-slate-900 border-b border-slate-800 px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 sticky top-0 z-50 shadow-lg">
+          <div>
+            <div className="flex items-center space-x-2">
+              <span className="bg-blue-600 text-white text-xs px-2.5 py-0.5 rounded font-bold">
+                {currentExam.subject}
+              </span>
+              <h2 className="font-bold text-sm md:text-base">{currentExam.title}</h2>
+            </div>
+            <p className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span>
+                Siswa: <b className="text-white">{studentName}</b> ({studentId} - {studentClass})
+              </span>
+              {currentExam.antiCheat.shuffleQuestions && (
+                <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                  <Shuffle className="w-3 h-3" />
+                  Acak per Siswa {packetCode ? `(Paket #${packetCode})` : ''}
+                </span>
+              )}
+            </p>
+          </div>
+
+          <div className="flex items-center flex-wrap gap-2">
+            {currentExam.antiCheat.fullscreen && !isFullscreenActive && (
+              <button
+                type="button"
+                onClick={enterFullscreenAndWakeLock}
+                className="flex items-center space-x-1.5 bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 px-3 py-1.5 rounded-xl text-xs text-blue-300 font-semibold transition-all"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>Layar Penuh</span>
+              </button>
+            )}
+            {currentExam.antiCheat.detectTabSwitch && (
+              <div className="flex items-center space-x-1.5 bg-amber-500/10 border border-amber-500/20 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs text-amber-400 font-medium">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>Pelanggaran: {tabSwitches}/{maxAllowed}</span>
+              </div>
+            )}
+            <div className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-xl font-mono font-bold text-base sm:text-lg border ${
+              remainingSeconds <= 300
+                ? 'bg-red-500/10 border-red-500/30 text-red-400 animate-pulse'
+                : 'bg-slate-950 border-slate-700 text-amber-400'
+            }`}>
+              <Clock className="w-4 h-4 sm:w-5 sm:h-5" />
+              <span>{formatTime(remainingSeconds)}</span>
+            </div>
+          </div>
+        </header>
+
+        {showWarningBanner && (
+          <div className="bg-red-600 text-white px-4 sm:px-6 py-3 text-center text-xs sm:text-sm font-bold flex flex-wrap items-center justify-center gap-2 shadow-lg">
+            <AlertTriangle className="w-5 h-5 shrink-0" />
+            <span>PERINGATAN: Anda terdeteksi membuka tab atau window lain! Pelanggaran ke-{tabSwitches} dari {maxAllowed} batas maksimal.</span>
+            <button onClick={() => setShowWarningBanner(false)} className="underline ml-2 text-xs bg-black/20 px-2.5 py-1 rounded">Tutup</button>
+          </div>
+        )}
+
+        {/* Exam Body — extra bottom safe-area clearance prevents mobile Back & Home bar from covering Previous/Next buttons */}
+        <main className="max-w-4xl mx-auto w-full px-4 pt-5 sm:pt-8 pb-[calc(7.5rem+env(safe-area-inset-bottom,0px))] sm:pb-12 flex-1 space-y-6">
+          {isOneByOne && activeQuestion ? (
+            <>
+              {/* Progress & Question Number Navigator */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xl space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    <span className="text-xs font-bold uppercase tracking-wider text-blue-400">
+                      Soal {currentQuestionIndex + 1} dari {totalQuestions}
+                    </span>
+                    <span className="text-xs text-slate-400">
+                      • Terjawab: <b className="text-emerald-400">{answeredCount}</b> / {totalQuestions}
+                    </span>
+                  </div>
+                  <button
+                    onClick={() => setShowSubmitModal(true)}
+                    className="text-xs font-semibold bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-400 border border-emerald-500/30 px-3 py-1.5 rounded-lg transition-all"
+                  >
+                    Selesai &amp; Kumpulkan
+                  </button>
+                </div>
+
+                {/* Progress Bar */}
+                <div className="w-full h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+                  <div
+                    className="h-full bg-gradient-to-r from-blue-600 to-emerald-500 transition-all duration-300"
+                    style={{ width: `${totalQuestions > 0 ? Math.round((answeredCount / totalQuestions) * 100) : 0}%` }}
+                  />
+                </div>
+
+                {/* Numbered Question Selector Grid */}
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {shuffledQuestions.map((q, idx) => {
+                    const isCurrent = idx === currentQuestionIndex;
+                    const isAnswered = isQuestionAnswered(q, answers);
+                    return (
+                      <button
+                        key={q.id}
+                        type="button"
+                        onClick={() => setCurrentQuestionIndex(idx)}
+                        className={`w-9 h-9 rounded-lg text-xs font-bold font-mono transition-all border ${
+                          isCurrent
+                            ? 'bg-blue-600 border-blue-400 text-white shadow-md shadow-blue-600/30 scale-105'
+                            : isAnswered
+                            ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-300 hover:bg-emerald-600/30'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-600 hover:text-white'
+                        }`}
+                        title={`Buka Soal Nomor ${idx + 1}${isAnswered ? ' (Sudah dijawab)' : ' (Belum dijawab)'}`}
+                      >
+                        {idx + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Single Active Question Card */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+                <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+                  <div className="flex items-center gap-2.5">
+                    <span className="bg-blue-600 text-white text-xs sm:text-sm px-3 py-1 rounded-lg font-mono font-bold">
+                      Soal #{currentQuestionIndex + 1}
+                    </span>
+                    {isQuestionAnswered(activeQuestion, answers) ? (
+                      <span className="text-xs text-emerald-400 font-medium bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-0.5 rounded-full">
+                        Sudah Dijawab
+                      </span>
+                    ) : (
+                      <span className="text-xs text-slate-400 font-medium bg-slate-800 px-2.5 py-0.5 rounded-full">
+                        Belum Dijawab
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-xs text-slate-400">Bobot: {activeQuestion.points} poin</span>
+                </div>
+
+                {activeQuestionImageSrc && (
+                  <div className="rounded-xl overflow-hidden border border-slate-800 bg-slate-950 p-3 flex justify-center">
+                    <img
+                      src={activeQuestionImageSrc}
+                      alt={`Gambar Soal ${currentQuestionIndex + 1}`}
+                      referrerPolicy="no-referrer"
+                      className="max-h-80 w-auto object-contain rounded-lg"
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <h4 className="font-semibold text-white text-base sm:text-lg leading-relaxed whitespace-pre-line">
+                    {activeQuestion.text}
+                  </h4>
+                  {activeQuestion.description && (
+                    <p className="text-xs sm:text-sm text-slate-400 whitespace-pre-line">
+                      {activeQuestion.description}
+                    </p>
+                  )}
+                </div>
+
+                {renderQuestionAnswerControl(activeQuestion)}
+
+                {/* Previous / Next / Submit Navigation */}
+                <div className="pt-6 border-t border-slate-800 flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    disabled={isFirstQuestion}
+                    onClick={() => setCurrentQuestionIndex(prev => Math.max(0, prev - 1))}
+                    className={`flex items-center space-x-2 px-5 py-3 rounded-xl text-sm font-semibold transition-all border ${
+                      isFirstQuestion
+                        ? 'bg-slate-950/50 border-slate-800 text-slate-600 cursor-not-allowed'
+                        : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-white'
+                    }`}
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    <span>Sebelumnya</span>
+                  </button>
+
+                  {isLastQuestion ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowSubmitModal(true)}
+                      className="flex items-center space-x-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-6 sm:px-8 py-3 rounded-xl text-sm transition-all shadow-lg shadow-emerald-600/30"
+                    >
+                      <span>Selesai &amp; Kirim Jawaban (1x)</span>
+                      <CheckCircle2 className="w-4 h-4" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setCurrentQuestionIndex(prev => Math.min(totalQuestions - 1, prev + 1))}
+                      className="flex items-center space-x-2 bg-blue-600 hover:bg-blue-500 text-white font-bold px-6 py-3 rounded-xl text-sm transition-all shadow-lg shadow-blue-600/30"
+                    >
+                      <span>Berikutnya</span>
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : (
+            /* Fallback: All Questions List Mode (when teacher disables one-by-one) */
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-6">
+              <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+                <span className="text-xs font-semibold uppercase tracking-wider text-blue-400">
+                  Ujian Sekolah CBT ({currentExam.antiCheat.shuffleQuestions ? 'Acak Soal per Siswa' : 'Urutan Standar'})
+                </span>
+                <span className="text-xs text-slate-400">Terjawab: {answeredCount} / {totalQuestions} Butir</span>
+              </div>
+
+              <div className="space-y-8">
+                {shuffledQuestions.map((q, idx) => (
+                  <div key={q.id} className="bg-slate-950 border border-slate-800/80 p-6 rounded-xl space-y-4">
+                    <h4 className="font-semibold text-white text-sm md:text-base flex items-start gap-3">
+                      <span className="bg-blue-600 text-white text-xs px-2.5 py-1 rounded-lg font-mono">
+                        Soal #{idx + 1}
+                      </span>
+                      <span className="flex-1 whitespace-pre-line">{q.text}</span>
+                    </h4>
+
+                    {(() => {
+                      const listImgSrc = getDisplayImageUrl(q.imageUrl);
+                      return listImgSrc ? (
+                        <div className="rounded-lg overflow-hidden border border-slate-800 bg-slate-900 p-2 max-w-md">
+                          <img
+                            src={listImgSrc}
+                            alt={`Gambar Soal ${idx + 1}`}
+                            referrerPolicy="no-referrer"
+                            className="max-h-64 w-auto object-contain rounded"
+                          />
+                        </div>
+                      ) : null;
+                    })()}
+
+                    <div className="pl-2 sm:pl-8">
+                      {renderQuestionAnswerControl(q)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-6 border-t border-slate-800 flex justify-between items-center">
+                <p className="text-xs text-slate-400">Jawaban hanya dapat disubmit 1 kali. Periksa kembali sebelum mengirim.</p>
+                <button
+                  type="button"
+                  onClick={() => setShowSubmitModal(true)}
+                  className="flex items-center space-x-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-8 py-3 rounded-xl text-sm transition-all shadow-lg shadow-emerald-600/30"
+                >
+                  <span>Selesai &amp; Kirim Jawaban (1x)</span>
+                  <CheckCircle2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+        </main>
+
+        {/* Submit Confirmation Modal */}
+        {showSubmitModal && (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-5">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-white">Konfirmasi Kirim Jawaban</h3>
+                  <p className="text-xs text-slate-400">Jawaban hanya dapat disubmit 1 (satu) kali.</p>
+                </div>
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2 text-sm">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Total Soal</span>
+                  <span className="font-bold text-white">{totalQuestions} butir</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Sudah Dijawab</span>
+                  <span className="font-bold text-emerald-400">{answeredCount} butir</span>
+                </div>
+                {totalQuestions - answeredCount > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Belum Dijawab</span>
+                    <span className="font-bold text-amber-400">{totalQuestions - answeredCount} butir</span>
+                  </div>
+                )}
+              </div>
+
+              {totalQuestions - answeredCount > 0 && (
+                <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl p-3">
+                  Masih ada {totalQuestions - answeredCount} soal yang belum dijawab. Pastikan Anda sudah yakin sebelum mengumpulkan.
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => setShowSubmitModal(false)}
+                  className="px-4 py-2.5 rounded-xl text-sm font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 transition-all"
+                >
+                  Kembali Cek Soal
+                </button>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => void calculateScoreAndSubmit()}
+                  className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white shadow-lg shadow-emerald-600/30 transition-all"
+                >
+                  {isSubmitting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Mengirim...</span>
+                    </>
+                  ) : (
+                    <span>Ya, Kirim Sekarang</span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Fullscreen Recovery Overlay (triggered after returning from another tab/window or exiting fullscreen) */}
+        {needsFullscreenResume && currentExam.antiCheat.fullscreen && !showSubmitModal && (
+          <div className="fixed inset-0 z-[60] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-slate-900 border border-blue-500/40 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-5">
+              <div className="w-14 h-14 rounded-2xl bg-blue-600/20 border border-blue-500/30 text-blue-400 flex items-center justify-center mx-auto">
+                <Maximize2 className="w-7 h-7" />
+              </div>
+              <div className="space-y-2">
+                <h3 className="text-lg font-bold text-white">Kembali ke Mode Layar Penuh</h3>
+                <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                  Mode layar penuh terhenti saat Anda keluar dari halaman ujian. Ketuk tombol di bawah agar layar kembali penuh dan tombol <b>Sebelumnya</b> / <b>Berikutnya</b> tidak tertutup tombol Back &amp; Home HP.
+                </p>
+                {tabSwitches > 0 && (
+                  <p className="text-xs font-semibold text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2">
+                    Peringatan pindah tab/window: {tabSwitches} dari {maxAllowed} batas maksimal.
+                  </p>
+                )}
+              </div>
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={enterFullscreenAndWakeLock}
+                  className="w-full flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 text-white font-bold px-5 py-3 rounded-xl text-sm shadow-lg shadow-blue-600/30 transition-all"
+                >
+                  <Maximize2 className="w-4 h-4" />
+                  <span>Kembali ke Layar Penuh &amp; Lanjutkan</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNeedsFullscreenResume(false)}
+                  className="w-full text-xs text-slate-400 hover:text-slate-200 py-2 transition-colors"
+                >
+                  Lanjutkan sementara tanpa layar penuh
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+        {/* Left: Select Exam */}
+        <div className="lg:col-span-1 space-y-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+            <h3 className="font-bold text-white text-base">Pilih Jadwal Ujian</h3>
+            <p className="text-xs text-slate-400">Pilih mata pelajaran ulangan yang akan dikerjakan hari ini.</p>
+            <div className="space-y-2">
+              {exams.map(ex => (
+                <div
+                  key={ex.id}
+                  onClick={() => setSelectedExamId(ex.id)}
+                  className={`p-4 rounded-xl cursor-pointer border transition-all ${
+                    ex.id === selectedExamId
+                      ? 'bg-blue-600/10 border-blue-500 text-white'
+                      : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-xs text-slate-400 mb-1">
+                    <span className="bg-blue-500/20 text-blue-300 px-2 py-0.5 rounded">{ex.subject}</span>
+                    <span>{ex.durationMinutes} Menit</span>
+                  </div>
+                  <h4 className="font-semibold text-sm">{ex.title}</h4>
+                  <div className="mt-2 text-xs text-amber-400 font-mono">
+                    Token: {ex.token}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Student Login / Token Gate */}
+        <div className="lg:col-span-2">
+          {currentExam ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 shadow-xl">
+              <div className="border-b border-slate-800 pb-6 mb-6">
+                <span className="text-xs font-semibold text-blue-400 uppercase tracking-wider">Portal CBT Siswa</span>
+                <h3 className="text-2xl font-bold text-white mt-1">{currentExam.title}</h3>
+                <div className="flex items-center gap-4 mt-3 text-xs text-slate-400">
+                  <span className="flex items-center gap-1"><Clock className="w-4 h-4 text-amber-400" /> {currentExam.durationMinutes} Menit</span>
+                  <span className="flex items-center gap-1"><Key className="w-4 h-4 text-emerald-400" /> Token Wajib</span>
+                  <span className="flex items-center gap-1"><Monitor className="w-4 h-4 text-blue-400" /> Acak Soal & Submit 1x</span>
+                </div>
+              </div>
+
+              <form onSubmit={handleStartExam} className="space-y-6 max-w-lg">
+                {loginError && (
+                  <div className="bg-red-500/10 border border-red-500/30 text-red-300 text-xs p-4 rounded-xl flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <span>{loginError}</span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
+                    Nama Lengkap Siswa
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={studentName}
+                    onChange={e => setStudentName(e.target.value)}
+                    placeholder="Contoh: Ahmad Rizki"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
+                      Nomor Induk Siswa (NIS)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={studentId}
+                      onChange={e => setStudentId(e.target.value)}
+                      placeholder="Contoh: 10492"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
+                      Kelas
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={studentClass}
+                      onChange={e => setStudentClass(e.target.value)}
+                      placeholder="Contoh: XII IPA 1"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
+                    Token Ujian (Diberikan Pengawas)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={enteredToken}
+                    onChange={e => setEnteredToken(e.target.value.toUpperCase())}
+                    placeholder="Masukkan Token (Misal: MAT12OK)"
+                    className="w-full bg-slate-950 border-2 border-amber-500/50 rounded-xl px-4 py-3 text-amber-400 font-mono font-bold text-center tracking-widest text-lg focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+
+                <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl text-xs text-slate-400 space-y-1">
+                  <p className="font-semibold text-slate-300 mb-1">Ketentuan Ujian CBT:</p>
+                  <p>1. Soal tampil satu per satu dilengkapi tombol <b>Sebelumnya</b> &amp; <b>Berikutnya</b>.</p>
+                  <p>2. Nomor &amp; urutan soal diacak secara unik per siswa (berdasarkan NIS).</p>
+                  <p>3. Setiap siswa <b>hanya dapat submit jawaban 1 kali</b>, diikuti tombol Keluar Ujian.</p>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoadingForm}
+                  className="w-full flex items-center justify-center space-x-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white font-bold py-3.5 rounded-xl text-sm transition-all shadow-lg shadow-blue-600/30"
+                >
+                  {isLoadingForm ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Mengambil Soal dari Google Form...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-4 h-4" />
+                      <span>Mulai Mengerjakan Ujian</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+};
