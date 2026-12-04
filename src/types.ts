@@ -8,7 +8,10 @@ export interface Question {
   entryId?: string;
   required?: boolean;
   options: string[];
-  correctAnswer: number; // index 0-3, or -1 if graded by Google Form Quiz
+  submitOptions?: string[]; // exact raw option values required by Google Form /formResponse
+  correctAnswer: number; // index 0-n, or -1 if ungraded / non-single-choice
+  correctAnswers?: number[]; // indices for checkbox answer keys
+  correctAnswerTexts?: string[]; // accepted answers for short_answer keys
   points: number;
   imageUrl?: string;
 }
@@ -49,6 +52,7 @@ export interface GoogleFormIdentityFields {
   nameEntryId?: string;
   nisEntryId?: string;
   classEntryId?: string;
+  classOptions?: string[];
   tokenEntryId?: string;
 }
 
@@ -60,8 +64,11 @@ export interface Exam {
   durationMinutes: number;
   token: string;
   googleFormUrl: string;
+  googleFormEditUrl?: string;
   googleSheetUrl: string;
   formActionUrl?: string;
+  formFbzx?: string;
+  collectsEmail?: boolean;
   sectionCount?: number;
   identityFields?: GoogleFormIdentityFields;
   syncedFormUrl?: string;

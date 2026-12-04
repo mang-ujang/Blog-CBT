@@ -1,18 +1,29 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { User } from 'firebase/auth';
 import { Exam, Question, ViolationApprovalRequest } from '../types';
 import {
   checkStudentSubmissionInGoogleSheet,
+  extractGoogleFormEditId,
+  fetchQuestionsAndKeysFromGoogleFormsApi,
   fetchQuestionsFromGoogleForm,
   getDisplayImageUrl,
   inlineQuestionImage,
   normalizeDriveImageUrl,
 } from '../utils/googleFormApi';
 import {
+  clearWorkspaceAccessToken,
+  getWorkspaceAccessToken,
+  initGoogleWorkspaceAuth,
+  signInWithGoogleForForms,
+  signOutGoogleWorkspace,
+} from '../utils/googleWorkspaceAuth';
+import { questionHasAnswerKey } from '../utils/examScoring';
+import {
   decideViolationApprovalRequest,
   deleteViolationApprovalRequest,
   fetchViolationApprovalRequests,
 } from '../utils/violationApprovalApi';
-import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X, ShieldCheck, Lock, XCircle } from 'lucide-react';
+import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X, ShieldCheck, Lock, XCircle, LogOut } from 'lucide-react';
 
 interface TeacherDashboardProps {
   exams: Exam[];
@@ -44,6 +55,54 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [isRefreshingRequests, setIsRefreshingRequests] = useState<boolean>(false);
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [hasGoogleToken, setHasGoogleToken] = useState<boolean>(Boolean(getWorkspaceAccessToken()));
+  const [isSigningInGoogle, setIsSigningInGoogle] = useState<boolean>(false);
+  const [isImportingWithKeys, setIsImportingWithKeys] = useState<boolean>(false);
+  const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = initGoogleWorkspaceAuth(
+      (user) => {
+        setGoogleUser(user);
+        setHasGoogleToken(true);
+      },
+      () => {
+        setGoogleUser(null);
+        setHasGoogleToken(false);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setIsSigningInGoogle(true);
+    setGoogleAuthError(null);
+    setFetchError(null);
+    try {
+      const result = await signInWithGoogleForForms();
+      setGoogleUser(result.user);
+      setHasGoogleToken(true);
+    } catch (err: unknown) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: string }).code) : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setGoogleAuthError('Jendela masuk Google ditutup sebelum selesai.');
+      } else {
+        setGoogleAuthError(
+          err instanceof Error ? err.message : 'Gagal masuk dengan akun Google. Silakan coba lagi.'
+        );
+      }
+    } finally {
+      setIsSigningInGoogle(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    await signOutGoogleWorkspace();
+    setGoogleUser(null);
+    setHasGoogleToken(false);
+    setGoogleAuthError(null);
+  };
 
   const loadViolationRequests = useCallback(async (silent = true) => {
     if (!silent) setIsRefreshingRequests(true);
@@ -144,6 +203,118 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setTimeout(() => setSaveBanner(null), 3000);
   };
 
+  const applyFetchedFormToExam = (
+    data: Awaited<ReturnType<typeof fetchQuestionsFromGoogleForm>>,
+    editUrlOverride?: string
+  ) => {
+    if (!currentExam) return;
+    const updatedExam: Exam = {
+      ...currentExam,
+      title:
+        currentExam.title === 'Ulangan Baru Mata Pelajaran' && data.title
+          ? data.title
+          : currentExam.title,
+      googleFormUrl: data.embedUrl || currentExam.googleFormUrl,
+      googleFormEditUrl: editUrlOverride ?? currentExam.googleFormEditUrl,
+      formActionUrl: data.actionUrl || currentExam.formActionUrl,
+      formFbzx: data.fbzx ?? currentExam.formFbzx,
+      collectsEmail: data.collectsEmail ?? false,
+      sectionCount: data.sectionCount,
+      identityFields: data.identityFields,
+      syncedFormUrl: data.embedUrl,
+      lastSyncedAt: new Date().toISOString(),
+      questions: data.questions,
+    };
+
+    setCurrentExam(updatedExam);
+    setExams(prev => prev.map(e => (e.id === updatedExam.id ? updatedExam : e)));
+
+    const mappedIdentity: string[] = [];
+    if (data.identityFields.nameEntryId) mappedIdentity.push('Nama');
+    if (data.identityFields.nisEntryId) mappedIdentity.push('Nomor Ujian');
+    if (data.identityFields.classEntryId) mappedIdentity.push('Kelas');
+    if (data.identityFields.tokenEntryId) mappedIdentity.push('Token');
+
+    const identityInfo =
+      mappedIdentity.length > 0
+        ? ` Kolom identitas dipetakan otomatis: ${mappedIdentity.join(', ')}.`
+        : '';
+    const imageInfo =
+      data.inlinedImageCount && data.inlinedImageCount > 0
+        ? `, ${data.inlinedImageCount} gambar disematkan permanen`
+        : data.imageCount && data.imageCount > 0
+        ? `, ${data.imageCount} gambar terdeteksi`
+        : '';
+    const keyInfo =
+      data.source === 'forms-api'
+        ? data.keyedCount && data.keyedCount > 0
+          ? ` beserta ${data.keyedCount} kunci jawaban & poin otomatis (nilai ujian langsung tampil setelah siswa selesai!)`
+          : ' (belum ditemukan kunci jawaban di Google Form)'
+        : '';
+
+    if (data.warnings && data.warnings.length > 0) {
+      setFetchWarnings(data.warnings);
+    }
+
+    setFetchSuccess(
+      `Berhasil mengimpor ${data.questions.length} butir soal${keyInfo}${imageInfo} dari "${data.title}".${identityInfo}`
+    );
+  };
+
+  const handleImportWithKeysFromGoogleForms = async () => {
+    if (!currentExam) return;
+    const editUrlCandidate = (currentExam.googleFormEditUrl || '').trim() || currentExam.googleFormUrl.trim();
+    if (!editUrlCandidate) {
+      setFetchError(
+        'Tempel URL Editor Google Form terlebih dahulu (contoh: https://docs.google.com/forms/d/1ABC.../edit).'
+      );
+      setFetchSuccess(null);
+      return;
+    }
+
+    let token = getWorkspaceAccessToken();
+    if (!token) {
+      setIsSigningInGoogle(true);
+      setGoogleAuthError(null);
+      try {
+        const res = await signInWithGoogleForForms();
+        setGoogleUser(res.user);
+        setHasGoogleToken(true);
+        token = res.accessToken;
+      } catch (err) {
+        setGoogleAuthError(
+          err instanceof Error ? err.message : 'Silakan masuk dengan akun Google pemilik formulir terlebih dahulu.'
+        );
+        setIsSigningInGoogle(false);
+        return;
+      } finally {
+        setIsSigningInGoogle(false);
+      }
+    }
+
+    setIsImportingWithKeys(true);
+    setFetchError(null);
+    setFetchSuccess(null);
+    setFetchWarnings([]);
+    setGoogleAuthError(null);
+
+    try {
+      const data = await fetchQuestionsAndKeysFromGoogleFormsApi(editUrlCandidate, token);
+      applyFetchedFormToExam(data, editUrlCandidate);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengimpor soal & kunci jawaban dari Google Forms.';
+      if (msg === 'AUTH_EXPIRED') {
+        clearWorkspaceAccessToken();
+        setHasGoogleToken(false);
+        setGoogleAuthError('Sesi akun Google telah berakhir. Klik "Sign in with Google" untuk masuk kembali.');
+      } else {
+        setFetchError(msg);
+      }
+    } finally {
+      setIsImportingWithKeys(false);
+    }
+  };
+
   const handleFetchFromGoogleForm = async () => {
     if (!currentExam) return;
     const rawUrl = currentExam.googleFormUrl.trim();
@@ -153,6 +324,30 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       return;
     }
 
+    // If user is already signed in with Google and pasted an /edit URL, import WITH answer keys automatically!
+    const token = getWorkspaceAccessToken();
+    const editCheck = extractGoogleFormEditId(rawUrl);
+    if (token && editCheck.formId) {
+      setIsImportingWithKeys(true);
+      setFetchError(null);
+      setFetchSuccess(null);
+      setFetchWarnings([]);
+      try {
+        const data = await fetchQuestionsAndKeysFromGoogleFormsApi(rawUrl, token);
+        applyFetchedFormToExam(data, rawUrl);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg === 'AUTH_EXPIRED') {
+          clearWorkspaceAccessToken();
+          setHasGoogleToken(false);
+        }
+        // Fall through to public fetch if API fails
+      } finally {
+        setIsImportingWithKeys(false);
+      }
+    }
+
     setIsFetchingForm(true);
     setFetchError(null);
     setFetchSuccess(null);
@@ -160,48 +355,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
     try {
       const data = await fetchQuestionsFromGoogleForm(rawUrl);
-      const updatedExam: Exam = {
-        ...currentExam,
-        title:
-          currentExam.title === 'Ulangan Baru Mata Pelajaran' && data.title
-            ? data.title
-            : currentExam.title,
-        googleFormUrl: data.embedUrl,
-        formActionUrl: data.actionUrl,
-        sectionCount: data.sectionCount,
-        identityFields: data.identityFields,
-        syncedFormUrl: data.embedUrl,
-        lastSyncedAt: new Date().toISOString(),
-        questions: data.questions,
-      };
-
-      setCurrentExam(updatedExam);
-      setExams(prev => prev.map(e => (e.id === updatedExam.id ? updatedExam : e)));
-
-      const mappedIdentity: string[] = [];
-      if (data.identityFields.nameEntryId) mappedIdentity.push('Nama');
-      if (data.identityFields.nisEntryId) mappedIdentity.push('Nomor Ujian');
-      if (data.identityFields.classEntryId) mappedIdentity.push('Kelas');
-      if (data.identityFields.tokenEntryId) mappedIdentity.push('Token');
-
-      const identityInfo =
-        mappedIdentity.length > 0
-          ? ` Kolom identitas terdeteksi & dipetakan otomatis: ${mappedIdentity.join(', ')}.`
-          : '';
-      const imageInfo =
-        data.inlinedImageCount && data.inlinedImageCount > 0
-          ? ` (${data.inlinedImageCount} gambar soal disematkan permanen agar pasti tampil di Blogspot)`
-          : data.imageCount && data.imageCount > 0
-          ? ` (${data.imageCount} gambar soal terdeteksi)`
-          : '';
-
-      if (data.warnings && data.warnings.length > 0) {
-        setFetchWarnings(data.warnings);
-      }
-
-      setFetchSuccess(
-        `Berhasil mengambil ${data.questions.length} butir soal${imageInfo} dari "${data.title}".${identityInfo} Jawaban siswa nantinya akan langsung terkirim ke Google Form & Google Sheets.`
-      );
+      applyFetchedFormToExam(data);
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : 'Gagal mengambil soal dari Google Form.');
     } finally {
@@ -560,12 +714,120 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       </div>
                     </div>
 
-                    <div className="pt-4 border-t border-slate-800 space-y-4">
+                    <div className="pt-4 border-t border-slate-800 space-y-5">
+                      {/* Direct Google Forms Import WITH Answer Keys */}
+                      <div className="bg-gradient-to-br from-emerald-950/40 via-slate-950 to-blue-950/30 border border-emerald-500/35 rounded-2xl p-5 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <Key className="w-4 h-4 text-emerald-400 shrink-0" />
+                              <h4 className="font-bold text-white text-sm">
+                                Impor Soal + Kunci Jawaban Otomatis dari Google Forms
+                              </h4>
+                              <span className="text-[11px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+                                Nilai Langsung Tampil
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                              Masuk dengan akun Google pemilik/editor formulir lalu tempel <b>URL Editor Google Form</b> (<span className="font-mono text-emerald-300">.../forms/d/.../edit</span>) untuk menarik soal, gambar, poin, dan <b>kunci jawaban kuis</b> sekaligus.
+                            </p>
+                          </div>
+
+                          <div className="shrink-0">
+                            {hasGoogleToken && googleUser ? (
+                              <div className="flex items-center gap-2 bg-slate-900 border border-emerald-500/40 rounded-xl px-3 py-2">
+                                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                                <div className="text-xs">
+                                  <span className="block font-semibold text-white leading-tight">
+                                    {googleUser.displayName || 'Akun Google Terhubung'}
+                                  </span>
+                                  <span className="block text-[11px] text-slate-400 leading-tight">
+                                    {googleUser.email}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleGoogleSignOut()}
+                                  title="Keluar akun Google"
+                                  className="ml-1 p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                                >
+                                  <LogOut className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isSigningInGoogle}
+                                onClick={() => void handleGoogleSignIn()}
+                                className="inline-flex items-center gap-2.5 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 border border-slate-300 font-medium px-4 py-2.5 rounded-xl text-xs shadow-sm transition-all whitespace-nowrap"
+                              >
+                                <svg
+                                  version="1.1"
+                                  xmlns="http://www.w3.org/2000/svg"
+                                  viewBox="0 0 48 48"
+                                  className="w-4 h-4 shrink-0"
+                                >
+                                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                                  <path fill="none" d="M0 0h48v48H0z" />
+                                </svg>
+                                <span>{isSigningInGoogle ? 'Menghubungkan...' : 'Sign in with Google'}</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {googleAuthError && (
+                          <div className="bg-red-500/10 border border-red-500/30 text-red-300 text-xs p-3 rounded-xl flex items-start gap-2">
+                            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                            <span>{googleAuthError}</span>
+                          </div>
+                        )}
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-300 uppercase mb-1.5">
+                            URL Editor Google Form (salin dari address bar saat mengedit form)
+                          </label>
+                          <div className="flex flex-col sm:flex-row gap-2.5">
+                            <input
+                              type="text"
+                              value={currentExam.googleFormEditUrl || ''}
+                              onChange={e =>
+                                setCurrentExam({ ...currentExam, googleFormEditUrl: e.target.value })
+                              }
+                              placeholder="https://docs.google.com/forms/d/1ABCDefgh.../edit"
+                              className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-4 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={isImportingWithKeys || isSigningInGoogle}
+                              onClick={() => void handleImportWithKeysFromGoogleForms()}
+                              className="flex items-center justify-center space-x-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold px-4 py-2.5 rounded-xl text-xs transition-all shadow-md shadow-emerald-600/25 whitespace-nowrap"
+                            >
+                              {isImportingWithKeys ? (
+                                <>
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                  <span>Mengimpor Soal &amp; Kunci...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Key className="w-4 h-4" />
+                                  <span>Impor Soal + Kunci Jawaban</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Public Link Import (Fallback without Google Sign-In) */}
                       <div>
                         <label className="block text-xs font-semibold text-slate-300 uppercase mb-2 flex flex-wrap items-center justify-between gap-2">
-                          <span>URL Google Form (Link Publik / Share)</span>
+                          <span>URL Google Form Publik (Link Share Siswa)</span>
                           <span className="text-blue-400 font-normal lowercase text-xs">
-                            Mendukung link forms.gle/... atau docs.google.com/forms/d/e/.../viewform
+                            Otomatis terisi saat impor dengan kunci, atau tempel forms.gle/... / viewform (tanpa kunci)
                           </span>
                         </label>
                         <div className="flex flex-col sm:flex-row gap-2.5">
@@ -578,9 +840,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           />
                           <button
                             type="button"
-                            disabled={isFetchingForm}
+                            disabled={isFetchingForm || isImportingWithKeys}
                             onClick={handleFetchFromGoogleForm}
-                            className="flex items-center justify-center space-x-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold px-4 py-2.5 rounded-xl text-xs transition-all shadow-md shadow-emerald-600/20 whitespace-nowrap"
+                            className="flex items-center justify-center space-x-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-60 text-slate-100 font-semibold px-4 py-2.5 rounded-xl text-xs transition-all whitespace-nowrap"
                           >
                             {isFetchingForm ? (
                               <>
@@ -590,7 +852,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                             ) : (
                               <>
                                 <DownloadCloud className="w-4 h-4" />
-                                <span>Ambil Soal dari Google Form</span>
+                                <span>Ambil Soal Publik</span>
                               </>
                             )}
                           </button>
@@ -774,19 +1036,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     )}
 
                     {(() => {
-                      const mcQuestions = currentExam.questions.filter(q => q.options.length > 0 && q.type !== 'checkbox');
-                      const keyedCount = mcQuestions.filter(q => q.correctAnswer >= 0).length;
-                      if (mcQuestions.length === 0) return null;
+                      const gradableQuestions = currentExam.questions.filter(q => q.type !== 'paragraph');
+                      const keyedCount = gradableQuestions.filter(questionHasAnswerKey).length;
+                      if (gradableQuestions.length === 0) return null;
                       return (
                         <div className={`text-xs p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
-                          keyedCount === mcQuestions.length
+                          keyedCount === gradableQuestions.length
                             ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                             : 'bg-blue-500/10 border-blue-500/30 text-blue-200'
                         }`}>
                           <span>
-                            <b>Kunci Jawaban Pilihan Ganda: {keyedCount} / {mcQuestions.length} soal ditandai.</b>{' '}
-                            {keyedCount < mcQuestions.length
-                              ? 'Klik bulatan di samping opsi yang benar agar halaman setelah Submit langsung menampilkan Nilai Akhir dan jumlah jawaban benar (misal: 8 benar dari 10 soal).'
+                            <b>Kunci Jawaban Tersedia: {keyedCount} / {gradableQuestions.length} soal.</b>{' '}
+                            {keyedCount < gradableQuestions.length
+                              ? 'Gunakan "Impor Soal + Kunci Jawaban" di tab Pengaturan & Google Form, atau tandai langsung kunci jawaban di bawah agar nilai langsung tampil setelah siswa selesai.'
                               : 'Halaman setelah Submit akan langsung menampilkan Nilai Akhir dan jumlah jawaban benar siswa.'}
                           </span>
                         </div>
@@ -798,10 +1060,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         const displayImageSrc = getDisplayImageUrl(q.imageUrl);
                         const isEmbeddedDataUri = Boolean(q.imageUrl?.startsWith('data:image/'));
                         const isExternalUrl = Boolean(q.imageUrl?.startsWith('https://'));
+                        const hasKey = questionHasAnswerKey(q);
                         return (
                         <div key={q.id} className="bg-slate-950 border border-slate-800 p-5 rounded-xl space-y-4">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center flex-wrap gap-2">
                               <span className="text-xs font-bold text-blue-400 bg-blue-500/10 px-2.5 py-1 rounded-lg">
                                 Soal #{idx + 1}
                               </span>
@@ -823,17 +1086,41 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                                   {q.entryId}
                                 </span>
                               )}
-                              {q.options.length > 0 && q.type !== 'checkbox' && (
+                              {q.type !== 'paragraph' && (
                                 <span className={`text-[11px] px-2 py-0.5 rounded font-medium ${
-                                  q.correctAnswer >= 0
+                                  hasKey
                                     ? 'bg-emerald-500/15 text-emerald-300'
                                     : 'bg-amber-500/15 text-amber-300'
                                 }`}>
-                                  {q.correctAnswer >= 0
+                                  {q.type === 'checkbox'
+                                    ? q.correctAnswers && q.correctAnswers.length > 0
+                                      ? `Kunci: ${q.correctAnswers.map(i => String.fromCharCode(65 + i)).join(', ')}`
+                                      : 'Pilih Kunci Centang'
+                                    : q.type === 'short_answer'
+                                    ? q.correctAnswerTexts && q.correctAnswerTexts.length > 0
+                                      ? `Kunci: ${q.correctAnswerTexts.join(' / ')}`
+                                      : 'Isi Kunci Jawaban'
+                                    : q.correctAnswer >= 0
                                     ? `Kunci: ${String.fromCharCode(65 + q.correctAnswer)}`
                                     : 'Pilih Kunci Jawaban'}
                                 </span>
                               )}
+                              <label className="inline-flex items-center gap-1 text-[11px] text-slate-400 bg-slate-900 border border-slate-800 px-2 py-0.5 rounded">
+                                <span>Poin:</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={1000}
+                                  value={q.points}
+                                  onChange={e =>
+                                    updateQuestion(idx, {
+                                      ...q,
+                                      points: Math.max(0, Number(e.target.value) || 0),
+                                    })
+                                  }
+                                  className="w-12 bg-transparent text-white font-mono text-center focus:outline-none"
+                                />
+                              </label>
                             </div>
                             <button
                               onClick={() => deleteQuestion(idx)}
@@ -928,35 +1215,79 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           </div>
                           {q.options.length > 0 ? (
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                              {q.options.map((opt, optIdx) => (
-                                <div key={optIdx} className="flex items-center gap-2">
-                                  <input
-                                    type="radio"
-                                    name={`correct-${q.id}`}
-                                    checked={q.correctAnswer === optIdx}
-                                    onChange={() => updateQuestion(idx, { ...q, correctAnswer: optIdx })}
-                                    title="Tandai sebagai Kunci Jawaban"
-                                    className="w-4 h-4 text-blue-600 bg-slate-900 border-slate-700"
-                                  />
-                                  <input
-                                    type="text"
-                                    value={opt}
-                                    onChange={e => {
-                                      const newOpts = [...q.options];
-                                      newOpts[optIdx] = e.target.value;
-                                      updateQuestion(idx, { ...q, options: newOpts });
-                                    }}
-                                    className={`w-full bg-slate-900 border rounded-lg px-3 py-1.5 text-xs text-white ${
-                                      q.correctAnswer === optIdx ? 'border-emerald-500/80 bg-emerald-500/5' : 'border-slate-700'
-                                    }`}
-                                    placeholder={`Pilihan ${String.fromCharCode(65 + optIdx)}`}
-                                  />
-                                </div>
-                              ))}
+                              {q.options.map((opt, optIdx) => {
+                                const isCheckbox = q.type === 'checkbox';
+                                const isSelectedKey = isCheckbox
+                                  ? Array.isArray(q.correctAnswers) && q.correctAnswers.includes(optIdx)
+                                  : q.correctAnswer === optIdx;
+                                return (
+                                  <div key={optIdx} className="flex items-center gap-2">
+                                    {isCheckbox ? (
+                                      <input
+                                        type="checkbox"
+                                        checked={isSelectedKey}
+                                        onChange={e => {
+                                          const current = Array.isArray(q.correctAnswers) ? q.correctAnswers : [];
+                                          const next = e.target.checked
+                                            ? [...new Set([...current, optIdx])].sort((a, b) => a - b)
+                                            : current.filter(i => i !== optIdx);
+                                          updateQuestion(idx, { ...q, correctAnswers: next });
+                                        }}
+                                        title="Tandai sebagai salah satu Kunci Jawaban"
+                                        className="w-4 h-4 text-emerald-600 rounded bg-slate-900 border-slate-700"
+                                      />
+                                    ) : (
+                                      <input
+                                        type="radio"
+                                        name={`correct-${q.id}`}
+                                        checked={isSelectedKey}
+                                        onChange={() => updateQuestion(idx, { ...q, correctAnswer: optIdx })}
+                                        title="Tandai sebagai Kunci Jawaban"
+                                        className="w-4 h-4 text-blue-600 bg-slate-900 border-slate-700"
+                                      />
+                                    )}
+                                    <input
+                                      type="text"
+                                      value={opt}
+                                      onChange={e => {
+                                        const newOpts = [...q.options];
+                                        newOpts[optIdx] = e.target.value;
+                                        updateQuestion(idx, { ...q, options: newOpts });
+                                      }}
+                                      className={`w-full bg-slate-900 border rounded-lg px-3 py-1.5 text-xs text-white ${
+                                        isSelectedKey ? 'border-emerald-500/80 bg-emerald-500/5' : 'border-slate-700'
+                                      }`}
+                                      placeholder={`Pilihan ${String.fromCharCode(65 + optIdx)}`}
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : q.type === 'short_answer' ? (
+                            <div className="space-y-1.5">
+                              <label className="block text-[11px] font-semibold text-emerald-300">
+                                Kunci Jawaban Isian Singkat (pisahkan dengan tanda | jika ada beberapa jawaban benar)
+                              </label>
+                              <input
+                                type="text"
+                                value={(q.correctAnswerTexts || []).join(' | ')}
+                                onChange={e => {
+                                  const parts = e.target.value
+                                    .split('|')
+                                    .map(s => s.trim())
+                                    .filter(Boolean);
+                                  updateQuestion(idx, {
+                                    ...q,
+                                    correctAnswerTexts: parts.length > 0 ? parts : undefined,
+                                  });
+                                }}
+                                placeholder="Contoh: Jakarta | DKI Jakarta"
+                                className="w-full bg-slate-900 border border-emerald-500/40 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400"
+                              />
                             </div>
                           ) : (
                             <p className="text-xs text-slate-400 italic">
-                              Soal tipe isian/uraian — siswa mengetik jawaban langsung dan dikirim ke Google Form.
+                              Soal tipe uraian — siswa mengetik jawaban langsung dan dikirim ke Google Form untuk dinilai guru.
                             </p>
                           )}
                         </div>

@@ -39,6 +39,7 @@ interface ParsedQuestion {
   description?: string;
   type: 'multiple_choice' | 'checkbox' | 'dropdown' | 'short_answer' | 'paragraph';
   options: string[];
+  submitOptions?: string[];
   correctAnswer: number;
   points: number;
   required: boolean;
@@ -49,6 +50,7 @@ interface ParsedIdentityFields {
   nameEntryId?: string;
   nisEntryId?: string;
   classEntryId?: string;
+  classOptions?: string[];
   tokenEntryId?: string;
 }
 
@@ -707,6 +709,10 @@ function parseGoogleFormHtml(html: string, finalUrl: URL) {
     ? actionMatch[1]
     : `${finalUrl.origin}${finalUrl.pathname.replace(/\/viewform.*$/, '/formResponse')}`;
 
+  const fbzxMatch = html.match(/name="fbzx"\s+value="(-?\d+)"/i);
+  const fbzx = fbzxMatch ? fbzxMatch[1] : undefined;
+  const collectsEmail = /<input[^>]+name="emailAddress"/i.test(html);
+
   const embedUrlObj = new URL(finalUrl.toString());
   embedUrlObj.searchParams.set('embedded', 'true');
   const embedUrl = embedUrlObj.toString();
@@ -780,9 +786,11 @@ function parseGoogleFormHtml(html: string, finalUrl: URL) {
     if (!mappedType) continue;
 
     const options: string[] = [];
+    const submitOptions: string[] = [];
     for (const rawOpt of rawOptions) {
       if (Array.isArray(rawOpt) && typeof rawOpt[0] === 'string' && rawOpt[0].trim() !== '') {
         options.push(rawOpt[0].trim());
+        submitOptions.push(rawOpt[0]);
       }
     }
 
@@ -815,6 +823,7 @@ function parseGoogleFormHtml(html: string, finalUrl: URL) {
       description: itemDesc || undefined,
       type: mappedType,
       options,
+      submitOptions: submitOptions.length > 0 ? submitOptions : undefined,
       correctAnswer: -1, // Public Google Form hides answer key; Google Form Quiz grades automatically
       points: 10,
       required,
@@ -825,14 +834,19 @@ function parseGoogleFormHtml(html: string, finalUrl: URL) {
     allParsed.push({ question: parsedQuestion, identityKind });
   }
 
-  // Separate identity fields (Nama, NIS, Kelas, Token) ONLY if there are actual exam questions remaining
+  // Separate identity fields (Nama, Nomor Ujian/NIS, Kelas, Token) ONLY if there are actual exam questions remaining
   const nonIdentityCount = allParsed.filter(x => x.identityKind === null).length;
   const identityFields: ParsedIdentityFields = {};
   const questions: ParsedQuestion[] = [];
 
   for (const item of allParsed) {
     if (item.identityKind && nonIdentityCount > 0 && !identityFields[item.identityKind]) {
-      identityFields[item.identityKind] = item.question.entryId;
+      if (item.identityKind === 'classEntryId' && item.question.submitOptions && item.question.submitOptions.length > 0) {
+        identityFields.classOptions = item.question.submitOptions;
+      }
+      if (item.identityKind !== 'classOptions') {
+        identityFields[item.identityKind] = item.question.entryId;
+      }
     } else {
       questions.push(item.question);
     }
@@ -852,6 +866,11 @@ function parseGoogleFormHtml(html: string, finalUrl: URL) {
 
   const imageCount = questions.filter(q => Boolean(q.imageUrl)).length;
   const warnings: string[] = [];
+  if (collectsEmail) {
+    warnings.push(
+      'Google Form ini mengaktifkan "Kumpulkan alamat email (Input responden)". Kolom Email siswa akan otomatis ditampilkan pada halaman login ujian.'
+    );
+  }
   if (missingImageCount > 0) {
     warnings.push(
       sectionCount > 0
@@ -865,6 +884,8 @@ function parseGoogleFormHtml(html: string, finalUrl: URL) {
     description,
     embedUrl,
     actionUrl,
+    fbzx,
+    collectsEmail,
     sectionCount,
     identityFields,
     questions,
@@ -1074,7 +1095,7 @@ async function startServer() {
       }
 
       const params = new URLSearchParams();
-      const allowedKeyRegex = /^(entry\.\d+(_sentinel)?|fvv|pageHistory|emailAddress)$/;
+      const allowedKeyRegex = /^(entry\.\d+(_sentinel)?|fvv|pageHistory|fbzx|partialResponse|submissionTimestamp|emailAddress)$/;
 
       for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
         if (!allowedKeyRegex.test(key)) continue;
@@ -1101,11 +1122,26 @@ async function startServer() {
         body: params.toString(),
       });
 
-      const ok = submitResp.status >= 200 && submitResp.status < 400;
+      const locationHeader = submitResp.headers.get('location') || '';
+      const isLoginRedirect =
+        submitResp.status >= 300 &&
+        submitResp.status < 400 &&
+        /accounts\.google\.com|ServiceLogin/i.test(locationHeader);
+
+      if (isLoginRedirect) {
+        res.status(502).json({
+          submitted: false,
+          error:
+            'Google Form mewajibkan login akun Google (opsi "Batasi ke 1 jawaban" atau "Khusus organisasi" aktif). Matikan opsi tersebut di Setelan Google Form agar jawaban siswa tersimpan.',
+        });
+        return;
+      }
+
+      const ok = submitResp.status === 200;
       if (!ok) {
         res.status(502).json({
           submitted: false,
-          error: `Google Form menolak kiriman jawaban (HTTP ${submitResp.status}). Pastikan tidak ada pertanyaan wajib terlewat atau batasan login Google.`,
+          error: `Google Form menolak kiriman jawaban (HTTP ${submitResp.status}). Pastikan seluruh soal wajib sudah dijawab, tidak ada batasan login Google, dan opsi jawaban sesuai dengan Google Form.`,
         });
         return;
       }

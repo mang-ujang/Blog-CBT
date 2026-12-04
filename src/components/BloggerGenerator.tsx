@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Exam } from '../types';
 import { generateBloggerHTMLSnippet, BloggerScriptMode } from '../utils/bloggerGenerator';
 import { extractGoogleSheetId } from '../utils/googleFormApi';
+import { questionHasAnswerKey } from '../utils/examScoring';
 import { Copy, Check, Code, Sparkles, Image as ImageIcon, ShieldCheck, KeyRound, AlertTriangle } from 'lucide-react';
 
 interface BloggerGeneratorProps {
@@ -30,10 +31,13 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
     ? currentExam.questions.filter(q => Boolean(q.imageUrl) && !(q.imageUrl || '').startsWith('data:image/')).length
     : 0;
   const totalQuestionsWithKey = currentExam
-    ? currentExam.questions.filter(q => typeof q.correctAnswer === 'number' && q.correctAnswer >= 0).length
+    ? currentExam.questions.filter(questionHasAnswerKey).length
+    : 0;
+  const mappedEntryCount = currentExam
+    ? currentExam.questions.filter(q => Boolean(q.entryId)).length
     : 0;
   const mcQuestionCount = currentExam
-    ? currentExam.questions.filter(q => !q.type || q.type === 'multiple_choice').length
+    ? currentExam.questions.filter(q => q.type !== 'paragraph').length
     : 0;
   const hasRealSheetId = Boolean(currentExam && extractGoogleSheetId(currentExam.googleSheetUrl || ''));
 
@@ -147,12 +151,14 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
         {currentExam && (
           <div className="space-y-3 mb-6">
             {currentExam.formActionUrl ? (
-              <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-xl text-xs text-emerald-300 space-y-1">
+              <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-xl text-xs text-emerald-300 space-y-1.5">
                 <p className="font-bold text-emerald-400">
-                  ✓ Tersinkronisasi dengan Google Form ({currentExam.questions.length} butir soal siap pakai)
+                  ✓ Tersinkronisasi dengan Google Form ({mappedEntryCount}/{currentExam.questions.length} soal memiliki kode kirim Google Form)
                 </p>
                 <p>
-                  Skrip Blogger di bawah sudah memuat seluruh soal dari Google Form Anda beserta pengiriman otomatis ke Google Form &amp; Google Sheets.
+                  Skrip Blogger di bawah menggunakan metode kirim formulir langsung ke Google Form &amp; Google Sheets.
+                  {currentExam.collectsEmail ? ' Kolom Email siswa aktif otomatis.' : ''}{' '}
+                  Pastikan di <b>Setelan Google Form → Jawaban</b>, opsi <b>&quot;Batasi ke 1 jawaban&quot;</b> &amp; <b>&quot;Khusus organisasi&quot;</b> dalam keadaan <b>MATI</b> agar kiriman dari Blogspot tidak ditolak Google.
                 </p>
               </div>
             ) : (
@@ -216,7 +222,7 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
                   </p>
                 ) : (
                   <p className="text-amber-300 leading-relaxed">
-                    Kunci jawaban belum ditandai (Google Form menyembunyikan kunci Quiz). Tandai kunci di tab <b>Butir Soal</b> agar nilai &amp; jumlah benar tampil langsung setelah Submit.
+                    Kunci jawaban belum tersedia. Gunakan fitur <b>Impor Soal + Kunci Jawaban (Google Forms)</b> di Dashboard Guru dengan masuk akun Google, atau tandai kunci manual di tab <b>Butir Soal</b>.
                   </p>
                 )}
               </div>

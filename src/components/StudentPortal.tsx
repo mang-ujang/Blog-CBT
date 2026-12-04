@@ -13,6 +13,7 @@ import {
   createViolationApprovalRequest,
   getViolationRequestStatus,
 } from '../utils/violationApprovalApi';
+import { evaluateExamAnswers } from '../utils/examScoring';
 import { Key, Clock, ShieldAlert, CheckCircle2, AlertTriangle, Monitor, Play, Award, LogOut, ChevronLeft, ChevronRight, Shuffle, Loader2, Maximize2, Lock, RotateCcw, XCircle } from 'lucide-react';
 
 const SUBMITTED_STORAGE_KEY = 'cbt_submitted_registry_v1';
@@ -692,6 +693,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
           ...currentExam,
           googleFormUrl: fetched.embedUrl,
           formActionUrl: fetched.actionUrl,
+          formFbzx: fetched.fbzx,
+          collectsEmail: fetched.collectsEmail,
           sectionCount: fetched.sectionCount,
           identityFields: fetched.identityFields,
           syncedFormUrl: fetched.embedUrl,
@@ -781,22 +784,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     // Lock immediately in localStorage so refreshing during submission cannot retake
     markStudentSubmitted(latestExam.id, latestId);
 
-    let correctCount = 0;
     const totalQuestions = latestQuestions.length;
     const answeredCount = latestQuestions.filter(q => isQuestionAnswered(q, latestAnswers)).length;
-    const gradedQuestions = latestQuestions.filter(q => q.correctAnswer >= 0);
-    const hasAnswerKeys = gradedQuestions.length > 0;
-
-    gradedQuestions.forEach(q => {
-      if (latestAnswers[q.id] === q.correctAnswer) {
-        correctCount++;
-      }
-    });
-
-    const score =
-      hasAnswerKeys && gradedQuestions.length > 0
-        ? Math.round((correctCount / gradedQuestions.length) * 100)
-        : 0;
+    const evalSummary = evaluateExamAnswers(latestQuestions, latestAnswers);
+    const { hasAnswerKeys, correctCount, gradedCount, score } = evalSummary;
     const timeSpent = Math.max(0, latestExam.durationMinutes * 60 - latestRemaining);
 
     let googleFormSubmitted: boolean | undefined;
@@ -829,7 +820,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       percentage: score,
       hasAnswerKeys,
       correctCount,
-      gradedCount: gradedQuestions.length,
+      gradedCount,
       answeredCount,
       totalQuestions,
       timeSpentSeconds: timeSpent,
