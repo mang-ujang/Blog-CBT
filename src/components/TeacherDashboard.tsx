@@ -43,7 +43,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       subject: 'Pelajaran',
       className: 'X / XI / XII',
       durationMinutes: 90,
-      token: 'TOKEN' + Math.floor(100 + Math.random() * 900),
+      token: 'CBT' + Date.now().toString(36).toUpperCase().slice(-5),
       googleFormUrl: '',
       googleSheetUrl: 'https://docs.google.com/spreadsheets/d/1.../edit',
       passingScore: 75,
