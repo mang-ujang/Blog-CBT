@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Exam, Question } from '../types';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Exam, Question, ViolationApprovalRequest } from '../types';
 import {
   checkStudentSubmissionInGoogleSheet,
   fetchQuestionsFromGoogleForm,
@@ -7,7 +7,12 @@ import {
   inlineQuestionImage,
   normalizeDriveImageUrl,
 } from '../utils/googleFormApi';
-import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X, ShieldCheck } from 'lucide-react';
+import {
+  decideViolationApprovalRequest,
+  deleteViolationApprovalRequest,
+  fetchViolationApprovalRequests,
+} from '../utils/violationApprovalApi';
+import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X, ShieldCheck, Lock, XCircle } from 'lucide-react';
 
 interface TeacherDashboardProps {
   exams: Exam[];
@@ -35,6 +40,57 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [isTestingSheet, setIsTestingSheet] = useState<boolean>(false);
   const [sheetCheckBanner, setSheetCheckBanner] = useState<{ ok: boolean; message: string } | null>(null);
   const [saveBanner, setSaveBanner] = useState<string | null>(null);
+  const [violationRequests, setViolationRequests] = useState<ViolationApprovalRequest[]>([]);
+  const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
+  const [decidingId, setDecidingId] = useState<string | null>(null);
+  const [isRefreshingRequests, setIsRefreshingRequests] = useState<boolean>(false);
+
+  const loadViolationRequests = useCallback(async (silent = true) => {
+    if (!silent) setIsRefreshingRequests(true);
+    try {
+      const list = await fetchViolationApprovalRequests();
+      setViolationRequests(list);
+    } finally {
+      if (!silent) setIsRefreshingRequests(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadViolationRequests(true);
+    const interval = setInterval(() => {
+      void loadViolationRequests(true);
+    }, 3000);
+    const onStorage = () => {
+      void loadViolationRequests(true);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [loadViolationRequests]);
+
+  const handleViolationDecision = async (reqId: string, decision: 'approved' | 'rejected') => {
+    setDecidingId(reqId);
+    try {
+      const note = decisionNotes[reqId] || '';
+      await decideViolationApprovalRequest(reqId, decision, note);
+      await loadViolationRequests(true);
+    } finally {
+      setDecidingId(null);
+    }
+  };
+
+  const handleClearViolationRequest = async (reqId: string) => {
+    await deleteViolationApprovalRequest(reqId);
+    await loadViolationRequests(true);
+  };
+
+  const pendingRequestsAll = violationRequests.filter(r => r.status === 'pending');
+  const currentExamRequests = currentExam
+    ? violationRequests.filter(r => r.examId === currentExam.id)
+    : violationRequests;
+  const currentExamPendingCount = currentExamRequests.filter(r => r.status === 'pending').length;
 
   const handleNewExam = () => {
     const newExam: Exam = {
@@ -53,6 +109,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         blockCopyPaste: true,
         detectTabSwitch: true,
         maxTabSwitches: 3,
+        requireTeacherApprovalOnLimit: true,
+        teacherUnlockCode: 'GURU' + Math.floor(1000 + Math.random() * 9000),
         keepAwake: true,
         shuffleQuestions: true,
         oneQuestionPerPage: true,
@@ -122,7 +180,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       const mappedIdentity: string[] = [];
       if (data.identityFields.nameEntryId) mappedIdentity.push('Nama');
-      if (data.identityFields.nisEntryId) mappedIdentity.push('NIS');
+      if (data.identityFields.nisEntryId) mappedIdentity.push('Nomor Ujian');
       if (data.identityFields.classEntryId) mappedIdentity.push('Kelas');
       if (data.identityFields.tokenEntryId) mappedIdentity.push('Token');
 
@@ -280,6 +338,24 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
       </div>
 
+      {pendingRequestsAll.length > 0 && activeTabSub !== 'security' && (
+        <div className="mb-6 bg-red-600/15 border border-red-500/40 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-sm text-red-200">
+            <AlertTriangle className="w-5 h-5 text-red-400 shrink-0" />
+            <span>
+              <b>{pendingRequestsAll.length} siswa</b> mencapai batas pelanggaran membuka tab dan sedang menunggu persetujuan atau penolakan Anda.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTabSub('security')}
+            className="bg-red-600 hover:bg-red-500 text-white font-bold px-4 py-2 rounded-xl text-xs whitespace-nowrap transition-all"
+          >
+            Tinjau Permintaan Sekarang
+          </button>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
         {/* Left Sidebar: List of Exams */}
         <div className="lg:col-span-1 space-y-3">
@@ -386,13 +462,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 </button>
                 <button
                   onClick={() => setActiveTabSub('security')}
-                  className={`py-3 px-4 text-sm font-medium border-b-2 transition-all whitespace-nowrap ${
+                  className={`py-3 px-4 text-sm font-medium border-b-2 transition-all whitespace-nowrap flex items-center gap-2 ${
                     activeTabSub === 'security'
                       ? 'border-blue-500 text-blue-400'
                       : 'border-transparent text-slate-400 hover:text-white'
                   }`}
                 >
-                  🛡️ Keamanan & Anti-Curang
+                  <span>🛡️ Keamanan &amp; Anti-Curang</span>
+                  {pendingRequestsAll.length > 0 && (
+                    <span className="bg-red-600 text-white text-[11px] font-bold px-2 py-0.5 rounded-full animate-pulse">
+                      {pendingRequestsAll.length}
+                    </span>
+                  )}
                 </button>
                 <button
                   onClick={() => setActiveTabSub('submissions')}
@@ -966,28 +1047,222 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                           />
                         </label>
                         {currentExam.antiCheat.detectTabSwitch && (
-                          <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                            <div>
-                              <span className="text-xs font-semibold text-amber-300 block">Batas Maksimal Peringatan (Maks. 3 Kali)</span>
-                              <span className="text-[11px] text-slate-400">Jika mencapai batas ini, ujian otomatis dihentikan &amp; jawaban langsung disubmit.</span>
+                          <div className="pt-3 border-t border-slate-800 space-y-4">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div>
+                                <span className="text-xs font-semibold text-amber-300 block">Batas Maksimal Peringatan (Maks. 5 Kali)</span>
+                                <span className="text-[11px] text-slate-400">Jumlah peringatan pindah tab/window sebelum ujian dikunci atau dihentikan.</span>
+                              </div>
+                              <select
+                                value={Math.min(5, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3))}
+                                onChange={e => setCurrentExam({
+                                  ...currentExam,
+                                  antiCheat: {
+                                    ...currentExam.antiCheat,
+                                    maxTabSwitches: Math.min(5, Math.max(1, Number(e.target.value)))
+                                  }
+                                })}
+                                className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-amber-400 focus:outline-none focus:border-blue-500"
+                              >
+                                <option value={1}>1 kali peringatan</option>
+                                <option value={2}>2 kali peringatan</option>
+                                <option value={3}>3 kali peringatan</option>
+                                <option value={4}>4 kali peringatan</option>
+                                <option value={5}>5 kali peringatan (Maksimal)</option>
+                              </select>
                             </div>
-                            <select
-                              value={Math.min(3, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3))}
-                              onChange={e => setCurrentExam({
-                                ...currentExam,
-                                antiCheat: {
-                                  ...currentExam.antiCheat,
-                                  maxTabSwitches: Math.min(3, Math.max(1, Number(e.target.value)))
-                                }
-                              })}
-                              className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-bold text-amber-400 focus:outline-none focus:border-blue-500"
-                            >
-                              <option value={1}>1 kali peringatan</option>
-                              <option value={2}>2 kali peringatan</option>
-                              <option value={3}>3 kali peringatan (Maksimal)</option>
-                            </select>
+
+                            <div className="pt-3 border-t border-slate-800/80 space-y-3">
+                              <label className="flex items-start justify-between gap-3 cursor-pointer">
+                                <div>
+                                  <span className="text-xs font-semibold text-emerald-300 block">
+                                    Kunci Ujian &amp; Minta Persetujuan Guru Saat Limit Tercapai (Rekomendasi)
+                                  </span>
+                                  <span className="text-[11px] text-slate-400 leading-relaxed block mt-0.5">
+                                    Jika aktif, saat batas pelanggaran tercapai ujian <b>tidak langsung disubmit</b> — ujian dijeda dan menunggu keputusan Anda di panel persetujuan di bawah (<b>Setujui Lanjutkan Ujian</b> atau <b>Tolak &amp; Submit Jawaban</b>). Jika dimatikan, jawaban langsung disubmit otomatis.
+                                  </span>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={currentExam.antiCheat.requireTeacherApprovalOnLimit !== false}
+                                  onChange={e => setCurrentExam({
+                                    ...currentExam,
+                                    antiCheat: {
+                                      ...currentExam.antiCheat,
+                                      requireTeacherApprovalOnLimit: e.target.checked
+                                    }
+                                  })}
+                                  className="w-5 h-5 mt-0.5 text-emerald-600 rounded bg-slate-900 border-slate-700 shrink-0"
+                                />
+                              </label>
+
+                              {currentExam.antiCheat.requireTeacherApprovalOnLimit !== false && (
+                                <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                  <div>
+                                    <span className="text-xs font-semibold text-blue-300 block">
+                                      Kode Persetujuan Guru / Pengawas (untuk Blogspot &amp; Pengawas di Lokasi)
+                                    </span>
+                                    <span className="text-[11px] text-slate-400">
+                                      Masukkan kode ini pada layar kunci siswa di Blogspot untuk menyetujui lanjut ujian atau menolak &amp; submit.
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="text"
+                                    value={currentExam.antiCheat.teacherUnlockCode || 'GURU2026'}
+                                    onChange={e => setCurrentExam({
+                                      ...currentExam,
+                                      antiCheat: {
+                                        ...currentExam.antiCheat,
+                                        teacherUnlockCode: e.target.value.toUpperCase().replace(/\s+/g, '').slice(0, 16)
+                                      }
+                                    })}
+                                    placeholder="GURU2026"
+                                    className="bg-slate-950 border border-blue-500/40 rounded-lg px-3 py-1.5 text-xs font-mono font-bold text-blue-300 tracking-wider w-full sm:w-40 text-center focus:outline-none focus:border-blue-400"
+                                  />
+                                </div>
+                              )}
+                            </div>
                           </div>
                         )}
+                      </div>
+
+                      {/* Live Teacher Approval / Rejection Panel for Students who hit Tab Limit */}
+                      <div className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden">
+                        <div className="px-4 py-3.5 bg-slate-900/80 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Lock className="w-4 h-4 text-amber-400" />
+                            <span className="text-sm font-bold text-white">
+                              Persetujuan &amp; Penolakan Pelanggaran Tab Siswa
+                            </span>
+                            {currentExamPendingCount > 0 && (
+                              <span className="bg-red-600 text-white text-[11px] font-bold px-2 py-0.5 rounded-full">
+                                {currentExamPendingCount} Menunggu
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void loadViolationRequests(false)}
+                            disabled={isRefreshingRequests}
+                            className="flex items-center gap-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg transition-all"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingRequests ? 'animate-spin' : ''}`} />
+                            <span>Segarkan</span>
+                          </button>
+                        </div>
+
+                        <div className="p-4 space-y-3">
+                          {violationRequests.length === 0 ? (
+                            <div className="text-center py-6 text-xs text-slate-400 space-y-1">
+                              <p className="font-medium text-slate-300">Belum ada siswa yang mencapai batas pelanggaran tab.</p>
+                              <p>
+                                Saat siswa mencapai batas pelanggaran pada ujian aktif, permintaan izin mereka akan muncul otomatis di sini agar Anda dapat <b>Menyetujui Lanjutkan Ujian</b> atau <b>Menolak &amp; Submit Jawaban</b>.
+                              </p>
+                            </div>
+                          ) : (
+                            violationRequests.map(req => {
+                              const isPending = req.status === 'pending';
+                              const isApproved = req.status === 'approved';
+                              const isDeciding = decidingId === req.id;
+                              return (
+                                <div
+                                  key={req.id}
+                                  className={`p-4 rounded-xl border space-y-3 ${
+                                    isPending
+                                      ? 'bg-amber-500/10 border-amber-500/40'
+                                      : isApproved
+                                      ? 'bg-emerald-500/5 border-emerald-500/30'
+                                      : 'bg-red-500/5 border-red-500/30'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div>
+                                      <div className="flex items-center flex-wrap gap-2">
+                                        <span className="font-bold text-white text-sm">{req.studentName}</span>
+                                        <span className="text-xs font-mono bg-slate-900 text-slate-300 px-2 py-0.5 rounded border border-slate-700">
+                                          No. Ujian: {req.studentId}
+                                        </span>
+                                        <span className="text-xs text-slate-400">{req.studentClass}</span>
+                                      </div>
+                                      <p className="text-[11px] text-slate-400 mt-1">
+                                        Ujian: <b className="text-slate-200">{req.examTitle}</b> • Pelanggaran:{' '}
+                                        <b className="text-red-400">{req.violations}/{req.maxViolations}</b> • Terjawab:{' '}
+                                        <b className="text-emerald-400">{req.answeredCount}/{req.totalQuestions}</b>
+                                      </p>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                      <span
+                                        className={`text-[11px] font-bold px-2.5 py-1 rounded-full ${
+                                          isPending
+                                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                            : isApproved
+                                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                            : 'bg-red-500/20 text-red-300 border border-red-500/40'
+                                        }`}
+                                      >
+                                        {isPending
+                                          ? 'Menunggu Keputusan Guru'
+                                          : isApproved
+                                          ? 'Disetujui Melanjutkan'
+                                          : 'Ditolak & Disubmit'}
+                                      </span>
+                                      {!isPending && (
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleClearViolationRequest(req.id)}
+                                          title="Hapus dari daftar"
+                                          className="text-slate-500 hover:text-slate-300 p-1"
+                                        >
+                                          <X className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {isPending && (
+                                    <div className="space-y-2.5 pt-2 border-t border-slate-800/70">
+                                      <input
+                                        type="text"
+                                        value={decisionNotes[req.id] || ''}
+                                        onChange={e =>
+                                          setDecisionNotes(prev => ({ ...prev, [req.id]: e.target.value }))
+                                        }
+                                        placeholder="Catatan guru (opsional, misal: Izinkan lanjut 1x lagi / Terbukti membuka browser lain)"
+                                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
+                                      />
+                                      <div className="flex flex-wrap gap-2">
+                                        <button
+                                          type="button"
+                                          disabled={isDeciding}
+                                          onClick={() => void handleViolationDecision(req.id, 'approved')}
+                                          className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold px-4 py-2 rounded-lg text-xs transition-all"
+                                        >
+                                          <CheckCircle2 className="w-4 h-4" />
+                                          <span>Setujui Lanjutkan Ujian</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isDeciding}
+                                          onClick={() => void handleViolationDecision(req.id, 'rejected')}
+                                          className="flex-1 flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white font-bold px-4 py-2 rounded-lg text-xs transition-all"
+                                        >
+                                          <XCircle className="w-4 h-4" />
+                                          <span>Tolak &amp; Submit Jawaban</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {!isPending && req.teacherNote && (
+                                    <p className="text-[11px] text-slate-300 italic">
+                                      Catatan Guru: {req.teacherNote}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
                       </div>
 
                       <label className="flex items-center justify-between p-4 bg-slate-950 border border-slate-800 rounded-xl cursor-pointer hover:border-slate-700">
@@ -1009,7 +1284,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       <label className="flex items-center justify-between p-4 bg-slate-950 border border-slate-800 rounded-xl cursor-pointer hover:border-slate-700">
                         <div>
                           <span className="font-semibold text-white block text-sm">Acak Nomor &amp; Urutan Soal per Siswa</span>
-                          <span className="text-xs text-slate-400">Setiap siswa (berdasarkan NIS) mendapatkan urutan nomor soal yang berbeda secara unik.</span>
+                          <span className="text-xs text-slate-400">Setiap siswa (berdasarkan Nomor Ujian) mendapatkan urutan nomor soal yang berbeda secara unik.</span>
                         </div>
                         <input
                           type="checkbox"

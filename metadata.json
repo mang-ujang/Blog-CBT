@@ -2,5 +2,7 @@
   "name": "CBT Master - Generator Google Form & Blogspot",
   "description": "Platform profesional guru untuk membuat ujian online, menghasilkan skrip Blogger CBT (Timer, Token, Anti-Curang, Fullscreen), dan manajemen Google Form & Sheets.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

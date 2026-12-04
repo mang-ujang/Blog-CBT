@@ -19,9 +19,30 @@ export interface AntiCheatSettings {
   blockCopyPaste: boolean;
   detectTabSwitch: boolean;
   maxTabSwitches: number;
+  requireTeacherApprovalOnLimit?: boolean;
+  teacherUnlockCode?: string;
   keepAwake: boolean;
   shuffleQuestions: boolean;
   oneQuestionPerPage: boolean;
+}
+
+export type ViolationApprovalStatus = 'pending' | 'approved' | 'rejected';
+
+export interface ViolationApprovalRequest {
+  id: string;
+  examId: string;
+  examTitle: string;
+  studentName: string;
+  studentId: string;
+  studentClass: string;
+  violations: number;
+  maxViolations: number;
+  answeredCount: number;
+  totalQuestions: number;
+  status: ViolationApprovalStatus;
+  createdAt: string;
+  decidedAt?: string;
+  teacherNote?: string;
 }
 
 export interface GoogleFormIdentityFields {

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { AnswerValue, Exam, Question, StudentSubmission } from '../types';
+import { AnswerValue, Exam, Question, StudentSubmission, ViolationApprovalStatus } from '../types';
 import { shuffleQuestionsForStudent, getStudentPacketCode } from '../utils/shuffle';
 import {
   checkStudentSubmissionInGoogleSheet,
@@ -9,9 +9,79 @@ import {
   isPlaceholderGoogleFormUrl,
   submitAnswersToGoogleForm,
 } from '../utils/googleFormApi';
-import { Key, Clock, ShieldAlert, CheckCircle2, AlertTriangle, Monitor, Play, Award, LogOut, ChevronLeft, ChevronRight, Shuffle, Loader2, Maximize2 } from 'lucide-react';
+import {
+  createViolationApprovalRequest,
+  getViolationRequestStatus,
+} from '../utils/violationApprovalApi';
+import { Key, Clock, ShieldAlert, CheckCircle2, AlertTriangle, Monitor, Play, Award, LogOut, ChevronLeft, ChevronRight, Shuffle, Loader2, Maximize2, Lock, RotateCcw, XCircle } from 'lucide-react';
 
 const SUBMITTED_STORAGE_KEY = 'cbt_submitted_registry_v1';
+const ACTIVE_SESSION_PREFIX = 'cbt_active_session_v1_';
+
+interface SavedExamSession {
+  examId: string;
+  studentName: string;
+  studentId: string;
+  studentClass: string;
+  startedAt: number;
+  currentIndex: number;
+  answers: Record<string, AnswerValue>;
+  tabSwitches: number;
+  isViolationLocked?: boolean;
+  approvalRequestId?: string | null;
+}
+
+function getSessionKey(examId: string): string {
+  return `${ACTIVE_SESSION_PREFIX}${examId}`;
+}
+
+function loadSavedSession(examId: string): SavedExamSession | null {
+  if (!examId) return null;
+  try {
+    const raw = localStorage.getItem(getSessionKey(examId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedExamSession>;
+    if (
+      !parsed ||
+      typeof parsed.studentId !== 'string' ||
+      !parsed.studentId.trim() ||
+      typeof parsed.startedAt !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      examId,
+      studentName: typeof parsed.studentName === 'string' ? parsed.studentName : '',
+      studentId: parsed.studentId,
+      studentClass: typeof parsed.studentClass === 'string' ? parsed.studentClass : '',
+      startedAt: parsed.startedAt,
+      currentIndex: typeof parsed.currentIndex === 'number' && parsed.currentIndex >= 0 ? parsed.currentIndex : 0,
+      answers: parsed.answers && typeof parsed.answers === 'object' ? parsed.answers : {},
+      tabSwitches: typeof parsed.tabSwitches === 'number' && parsed.tabSwitches >= 0 ? parsed.tabSwitches : 0,
+      isViolationLocked: Boolean(parsed.isViolationLocked),
+      approvalRequestId: typeof parsed.approvalRequestId === 'string' ? parsed.approvalRequestId : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveActiveSession(session: SavedExamSession) {
+  try {
+    localStorage.setItem(getSessionKey(session.examId), JSON.stringify(session));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearActiveSession(examId: string) {
+  if (!examId) return;
+  try {
+    localStorage.removeItem(getSessionKey(examId));
+  } catch {
+    // ignore
+  }
+}
 
 function loadSubmittedRegistry(): Record<string, boolean> {
   try {
@@ -69,10 +139,19 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
 
   // Timer & Anti cheat state
   const [remainingSeconds, setRemainingSeconds] = useState<number>(currentExam ? currentExam.durationMinutes * 60 : 3600);
+  const [examStartedAt, setExamStartedAt] = useState<number | null>(null);
+  const [savedSession, setSavedSession] = useState<SavedExamSession | null>(null);
   const [tabSwitches, setTabSwitches] = useState<number>(0);
   const [showWarningBanner, setShowWarningBanner] = useState<boolean>(false);
   const [isFullscreenActive, setIsFullscreenActive] = useState<boolean>(false);
   const [needsFullscreenResume, setNeedsFullscreenResume] = useState<boolean>(false);
+  const [isViolationLocked, setIsViolationLocked] = useState<boolean>(false);
+  const [approvalRequestId, setApprovalRequestId] = useState<string | null>(null);
+  const [approvalStatus, setApprovalStatus] = useState<ViolationApprovalStatus>('pending');
+  const [approvalTeacherNote, setApprovalTeacherNote] = useState<string | null>(null);
+  const [proctorPinInput, setProctorPinInput] = useState<string>('');
+  const [proctorPinError, setProctorPinError] = useState<string | null>(null);
+  const [showProctorPinForm, setShowProctorPinForm] = useState<boolean>(false);
   const [answers, setAnswers] = useState<Record<string, AnswerValue>>({});
   const [submissionResult, setSubmissionResult] = useState<StudentSubmission | null>(null);
   const lastViolationTimeRef = useRef<number>(0);
@@ -89,6 +168,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     studentId,
     studentClass,
     currentExam,
+    isViolationLocked,
   });
   latestStateRef.current = {
     answers,
@@ -99,6 +179,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     studentId,
     studentClass,
     currentExam,
+    isViolationLocked,
   };
 
   useEffect(() => {
@@ -110,8 +191,109 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   useEffect(() => {
     if (currentExam && !isExamStarted) {
       setRemainingSeconds(currentExam.durationMinutes * 60);
+      const found = loadSavedSession(currentExam.id);
+      if (found) {
+        const reg = { ...loadSubmittedRegistry(), ...submittedRegistry };
+        const key = `${currentExam.id}_${found.studentId.trim().toLowerCase()}`;
+        if (reg[key]) {
+          clearActiveSession(currentExam.id);
+          setSavedSession(null);
+        } else {
+          setSavedSession(found);
+        }
+      } else {
+        setSavedSession(null);
+      }
     }
-  }, [selectedExamId, currentExam, isExamStarted]);
+  }, [selectedExamId, currentExam, isExamStarted, submittedRegistry]);
+
+  // Auto-save studentAnswers, currentIndex, startedAt, and lock state whenever they change during an active exam
+  useEffect(() => {
+    if (!isExamStarted || isFinished || isExited || !currentExam || !examStartedAt || !studentId.trim()) {
+      return;
+    }
+    saveActiveSession({
+      examId: currentExam.id,
+      studentName,
+      studentId,
+      studentClass,
+      startedAt: examStartedAt,
+      currentIndex: currentQuestionIndex,
+      answers,
+      tabSwitches,
+      isViolationLocked,
+      approvalRequestId,
+    });
+  }, [
+    isExamStarted,
+    isFinished,
+    isExited,
+    currentExam,
+    examStartedAt,
+    studentName,
+    studentId,
+    studentClass,
+    currentQuestionIndex,
+    answers,
+    tabSwitches,
+    isViolationLocked,
+    approvalRequestId,
+  ]);
+
+  // Warn student before accidentally closing/refreshing tab while exam is active
+  useEffect(() => {
+    if (!isExamStarted || isFinished || isExited) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [isExamStarted, isFinished, isExited]);
+
+  // Poll teacher approval/rejection decision while locked at tab-switch limit
+  useEffect(() => {
+    if (!isExamStarted || isFinished || isExited || !isViolationLocked || !approvalRequestId) {
+      return;
+    }
+    let cancelled = false;
+
+    const checkStatus = async () => {
+      const result = await getViolationRequestStatus(approvalRequestId);
+      if (cancelled || !result) return;
+      if (result.teacherNote) {
+        setApprovalTeacherNote(result.teacherNote);
+      }
+      if (result.status === 'approved') {
+        setApprovalStatus('approved');
+      } else if (result.status === 'rejected') {
+        setApprovalStatus('rejected');
+        handleAutoSubmit(
+          result.teacherNote
+            ? `Permintaan melanjutkan ujian ditolak oleh guru (${result.teacherNote}). Jawaban Anda otomatis dikumpulkan.`
+            : 'Permintaan melanjutkan ujian ditolak oleh guru karena mencapai batas pelanggaran membuka tab. Jawaban Anda otomatis dikumpulkan.'
+        );
+      }
+    };
+
+    void checkStatus();
+    const interval = setInterval(() => {
+      void checkStatus();
+    }, 2000);
+
+    const onStorage = () => {
+      void checkStatus();
+    };
+    window.addEventListener('storage', onStorage);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [isExamStarted, isFinished, isExited, isViolationLocked, approvalRequestId]);
 
   const requestScreenWakeLock = () => {
     if (currentExam?.antiCheat.keepAwake && 'wakeLock' in navigator) {
@@ -173,10 +355,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     };
   }, [isExamStarted, isFinished, isExited, currentExam]);
 
-  // Timer interval
+  // Timer interval (paused while waiting for teacher violation approval)
   useEffect(() => {
     let interval: ReturnType<typeof setInterval> | null = null;
-    if (isExamStarted && !isFinished && !isExited) {
+    if (isExamStarted && !isFinished && !isExited && !isViolationLocked) {
       interval = setInterval(() => {
         setRemainingSeconds(prev => {
           if (prev <= 1) {
@@ -191,7 +373,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     return () => {
       if (interval) clearInterval(interval);
     };
-  }, [isExamStarted, isFinished, isExited]);
+  }, [isExamStarted, isFinished, isExited, isViolationLocked]);
 
   // Anti-cheat tab/window switch & fullscreen recovery listeners
   useEffect(() => {
@@ -199,8 +381,35 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
 
     let blurTimer: ReturnType<typeof setTimeout> | null = null;
 
+    const triggerViolationLock = (nextCount: number, maxAllowed: number) => {
+      const state = latestStateRef.current;
+      const answeredCount = state.shuffledQuestions.filter(q => isQuestionAnswered(q, state.answers)).length;
+      setIsViolationLocked(true);
+      setApprovalStatus('pending');
+      setApprovalTeacherNote(null);
+      setProctorPinInput('');
+      setProctorPinError(null);
+      setShowProctorPinForm(false);
+      setNeedsFullscreenResume(false);
+
+      void createViolationApprovalRequest({
+        examId: currentExam.id,
+        examTitle: currentExam.title,
+        studentName: state.studentName,
+        studentId: state.studentId,
+        studentClass: state.studentClass,
+        violations: nextCount,
+        maxViolations: maxAllowed,
+        answeredCount,
+        totalQuestions: state.shuffledQuestions.length,
+      }).then(req => {
+        setApprovalRequestId(req.id);
+      });
+    };
+
     const recordViolation = () => {
       if (!currentExam.antiCheat.detectTabSwitch) return;
+      if (latestStateRef.current.isViolationLocked) return;
       const now = Date.now();
       if (now - lastViolationTimeRef.current < 1500) return;
       lastViolationTimeRef.current = now;
@@ -208,11 +417,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       setTabSwitches(prev => {
         const nextCount = prev + 1;
         setShowWarningBanner(true);
-        const maxAllowed = Math.min(3, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3));
+        const maxAllowed = Math.min(5, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3));
         if (nextCount >= maxAllowed) {
-          handleAutoSubmit(
-            `Ujian dihentikan otomatis karena terdeteksi membuka tab atau window lain sebanyak ${maxAllowed} kali.`
-          );
+          if (currentExam.antiCheat.requireTeacherApprovalOnLimit !== false) {
+            triggerViolationLock(nextCount, maxAllowed);
+          } else {
+            handleAutoSubmit(
+              `Ujian dihentikan otomatis karena terdeteksi membuka tab atau window lain sebanyak ${maxAllowed} kali.`
+            );
+          }
         }
         return nextCount;
       });
@@ -225,7 +438,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
         requestScreenWakeLock();
         const currentlyFullscreen = Boolean(document.fullscreenElement);
         setIsFullscreenActive(currentlyFullscreen);
-        if (currentExam.antiCheat.fullscreen && !currentlyFullscreen) {
+        if (currentExam.antiCheat.fullscreen && !currentlyFullscreen && !latestStateRef.current.isViolationLocked) {
           setNeedsFullscreenResume(true);
         }
       }
@@ -243,7 +456,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     const handleFullscreenChange = () => {
       const active = Boolean(document.fullscreenElement);
       setIsFullscreenActive(active);
-      if (!active && currentExam.antiCheat.fullscreen) {
+      if (!active && currentExam.antiCheat.fullscreen && !latestStateRef.current.isViolationLocked) {
         setNeedsFullscreenResume(true);
       } else if (active) {
         setNeedsFullscreenResume(false);
@@ -287,11 +500,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       wakeLockRef.current.release().catch(() => {});
       wakeLockRef.current = null;
     }
+    if (currentExam) {
+      clearActiveSession(currentExam.id);
+    }
     submissionLockRef.current = false;
     setIsFullscreenActive(false);
     setNeedsFullscreenResume(false);
     setShowWarningBanner(false);
     setShowSubmitModal(false);
+    setIsViolationLocked(false);
+    setApprovalRequestId(null);
+    setApprovalStatus('pending');
+    setApprovalTeacherNote(null);
+    setExamStartedAt(null);
+    setSavedSession(null);
     setAutoSubmitReason(null);
     setIsExited(false);
     setIsFinished(false);
@@ -305,8 +527,104 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     setTabSwitches(0);
     setLoginError(null);
     setLoginNotice(
-      'Ujian sebelumnya telah ditutup dan jawaban telah tersimpan. Setiap NIS hanya dapat mengikuti ujian 1 (satu) kali.'
+      'Ujian sebelumnya telah ditutup dan jawaban telah tersimpan. Setiap Nomor Ujian hanya dapat mengikuti ujian 1 (satu) kali.'
     );
+  };
+
+  const handleResumeAfterApproval = () => {
+    setTabSwitches(0);
+    lastViolationTimeRef.current = 0;
+    setShowWarningBanner(false);
+    setIsViolationLocked(false);
+    setApprovalRequestId(null);
+    setApprovalStatus('pending');
+    setApprovalTeacherNote(null);
+    setProctorPinInput('');
+    setProctorPinError(null);
+    setShowProctorPinForm(false);
+    if (currentExam?.antiCheat.fullscreen) {
+      enterFullscreenAndWakeLock();
+    } else {
+      requestScreenWakeLock();
+    }
+  };
+
+  const handleDirectProctorDecision = (decision: 'approved' | 'rejected') => {
+    if (!currentExam) return;
+    const expectedCode = (currentExam.antiCheat.teacherUnlockCode || 'GURU2026').trim().toUpperCase();
+    if (proctorPinInput.trim().toUpperCase() !== expectedCode) {
+      setProctorPinError('Kode persetujuan pengawas salah. Periksa di Dashboard Guru -> Keamanan & Anti-Curang.');
+      return;
+    }
+    setProctorPinError(null);
+    if (decision === 'approved') {
+      setApprovalStatus('approved');
+      setApprovalTeacherNote('Disetujui langsung oleh pengawas.');
+    } else {
+      setApprovalStatus('rejected');
+      handleAutoSubmit(
+        'Permintaan melanjutkan ujian ditolak oleh pengawas karena mencapai batas pelanggaran membuka tab. Jawaban Anda otomatis dikumpulkan.'
+      );
+    }
+  };
+
+  const handleResumeSavedSession = () => {
+    if (!currentExam || !savedSession) return;
+    const reg = { ...loadSubmittedRegistry(), ...submittedRegistry };
+    const key = `${currentExam.id}_${savedSession.studentId.trim().toLowerCase()}`;
+    if (reg[key]) {
+      clearActiveSession(currentExam.id);
+      setSavedSession(null);
+      setLoginError(`Nomor Ujian ${savedSession.studentId} sudah menyelesaikan ujian ini.`);
+      return;
+    }
+
+    const qList = currentExam.antiCheat.shuffleQuestions
+      ? shuffleQuestionsForStudent(currentExam.questions, currentExam.id, savedSession.studentId)
+      : [...currentExam.questions];
+
+    const elapsedSec = Math.floor((Date.now() - savedSession.startedAt) / 1000);
+    const totalSec = currentExam.durationMinutes * 60;
+    const leftSec = Math.max(1, totalSec - Math.max(0, elapsedSec));
+
+    submissionLockRef.current = false;
+    setStudentName(savedSession.studentName);
+    setStudentId(savedSession.studentId);
+    setStudentClass(savedSession.studentClass);
+    setShuffledQuestions(qList);
+    setPacketCode(
+      currentExam.antiCheat.shuffleQuestions
+        ? getStudentPacketCode(currentExam.id, savedSession.studentId)
+        : ''
+    );
+    setCurrentQuestionIndex(Math.min(savedSession.currentIndex, Math.max(0, qList.length - 1)));
+    setAnswers(savedSession.answers);
+    setTabSwitches(savedSession.tabSwitches);
+    setExamStartedAt(savedSession.startedAt);
+    setRemainingSeconds(leftSec);
+    setShowWarningBanner(savedSession.tabSwitches > 0);
+    setIsViolationLocked(Boolean(savedSession.isViolationLocked));
+    setApprovalRequestId(savedSession.approvalRequestId || null);
+    setApprovalStatus('pending');
+    setNeedsFullscreenResume(false);
+    setShowSubmitModal(false);
+    setAutoSubmitReason(null);
+    setLoginError(null);
+    setLoginNotice(null);
+
+    if (currentExam.antiCheat.fullscreen && !savedSession.isViolationLocked && document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen()
+        .then(() => setIsFullscreenActive(true))
+        .catch(() => setIsFullscreenActive(false));
+    }
+
+    setIsExamStarted(true);
+  };
+
+  const handleDiscardSavedSession = () => {
+    if (!currentExam) return;
+    clearActiveSession(currentExam.id);
+    setSavedSession(null);
   };
 
   const handleStartExam = async (e: React.FormEvent) => {
@@ -315,7 +633,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     setLoginNotice(null);
 
     if (!studentName.trim() || !studentId.trim() || !studentClass.trim()) {
-      setLoginError('Mohon lengkapi Nama Lengkap, NIS, dan Kelas terlebih dahulu.');
+      setLoginError('Mohon lengkapi Nama Lengkap, Nomor Ujian, dan Kelas terlebih dahulu.');
       return;
     }
     if (enteredToken.trim().toUpperCase() !== currentExam.token.toUpperCase()) {
@@ -328,7 +646,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     const latestRegistry = { ...loadSubmittedRegistry(), ...submittedRegistry };
     if (latestRegistry[submissionKey]) {
       setLoginError(
-        `NIS ${studentId.trim()} (${studentName.trim()}) sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.`
+        `Nomor Ujian ${studentId.trim()} (${studentName.trim()}) sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.`
       );
       return;
     }
@@ -414,8 +732,13 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     lastViolationTimeRef.current = 0;
     setShowWarningBanner(false);
     setNeedsFullscreenResume(false);
+    setIsViolationLocked(false);
+    setApprovalRequestId(null);
+    setApprovalStatus('pending');
+    setApprovalTeacherNote(null);
     setShowSubmitModal(false);
     setAutoSubmitReason(null);
+    setExamStartedAt(Date.now());
     setRemainingSeconds(examToUse.durationMinutes * 60);
 
     // Request Fullscreen if enabled
@@ -517,6 +840,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       googleFormSubmitMessage,
     };
 
+    clearActiveSession(latestExam.id);
+    setSavedSession(null);
+    setIsViolationLocked(false);
+    setApprovalRequestId(null);
     setIsSubmitting(false);
     setShowSubmitModal(false);
     setSubmissionResult(sub);
@@ -615,7 +942,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
               <span className="font-bold text-white text-sm">{submissionResult.studentName}</span>
             </div>
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
-              <span className="text-xs text-slate-400 block mb-1">Nomor Induk (NIS)</span>
+              <span className="text-xs text-slate-400 block mb-1">Nomor Ujian</span>
               <span className="font-bold text-white text-sm">{submissionResult.studentId}</span>
             </div>
             <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80">
@@ -644,7 +971,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   }
 
   if (isExamStarted) {
-    const maxAllowed = Math.min(3, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3));
+    const maxAllowed = Math.min(5, Math.max(1, currentExam.antiCheat.maxTabSwitches || 3));
     const totalQuestions = shuffledQuestions.length;
     const answeredCount = shuffledQuestions.filter(q => isQuestionAnswered(q, answers)).length;
     const activeQuestion = shuffledQuestions[currentQuestionIndex];
@@ -1076,7 +1403,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
         )}
 
         {/* Fullscreen Recovery Overlay (triggered after returning from another tab/window or exiting fullscreen) */}
-        {needsFullscreenResume && currentExam.antiCheat.fullscreen && !showSubmitModal && (
+        {needsFullscreenResume && currentExam.antiCheat.fullscreen && !showSubmitModal && !isViolationLocked && (
           <div className="fixed inset-0 z-[60] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4">
             <div className="bg-slate-900 border border-blue-500/40 rounded-2xl max-w-md w-full p-6 shadow-2xl text-center space-y-5">
               <div className="w-14 h-14 rounded-2xl bg-blue-600/20 border border-blue-500/30 text-blue-400 flex items-center justify-center mx-auto">
@@ -1110,6 +1437,131 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
                   Lanjutkan sementara tanpa layar penuh
                 </button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* Violation Limit Lock Modal — waits for Teacher Approval or Rejection */}
+        {isViolationLocked && (
+          <div className="fixed inset-0 z-[70] bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-4">
+            <div className={`bg-slate-900 border rounded-2xl max-w-lg w-full p-6 sm:p-8 shadow-2xl text-center space-y-5 ${
+              approvalStatus === 'approved' ? 'border-emerald-500/50' : 'border-red-500/50'
+            }`}>
+              <div className={`w-16 h-16 rounded-2xl mx-auto flex items-center justify-center border ${
+                approvalStatus === 'approved'
+                  ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
+                  : 'bg-red-500/20 border-red-500/40 text-red-400'
+              }`}>
+                {approvalStatus === 'approved' ? (
+                  <CheckCircle2 className="w-8 h-8" />
+                ) : (
+                  <Lock className="w-8 h-8" />
+                )}
+              </div>
+
+              {approvalStatus === 'approved' ? (
+                <div className="space-y-3">
+                  <h3 className="text-xl font-bold text-emerald-400">
+                    Guru Menyetujui Anda Melanjutkan Ujian!
+                  </h3>
+                  <p className="text-sm text-slate-300 leading-relaxed">
+                    Permintaan izin Anda telah disetujui oleh guru. Seluruh jawaban sebelumnya tetap aman tersimpan. Mohon tidak membuka tab atau aplikasi lain lagi.
+                  </p>
+                  {approvalTeacherNote && (
+                    <div className="text-xs bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 rounded-xl px-4 py-2.5">
+                      Catatan Guru: {approvalTeacherNote}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleResumeAfterApproval}
+                    className="w-full flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-6 py-3.5 rounded-xl text-sm shadow-lg shadow-emerald-600/30 transition-all mt-2"
+                  >
+                    <Play className="w-4 h-4" />
+                    <span>Lanjutkan Ujian</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="space-y-2">
+                    <span className="inline-block text-xs font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-red-500/20 text-red-300 border border-red-500/30">
+                      Pelanggaran Tab: {tabSwitches} / {maxAllowed} (Batas Tercapai)
+                    </span>
+                    <h3 className="text-xl font-bold text-white">
+                      Ujian Dijeda — Menunggu Persetujuan Guru
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                      Anda telah mencapai batas maksimal pelanggaran membuka tab/window lain. Ujian <b>belum disubmit</b>, namun sementara dikunci hingga guru memberikan keputusan di <b>Dashboard Guru</b> (Setujui Melanjutkan atau Tolak &amp; Submit).
+                    </p>
+                  </div>
+
+                  <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-left text-xs space-y-1.5">
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Siswa</span>
+                      <span className="font-semibold text-white">{studentName} (No. Ujian: {studentId})</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Jawaban Tersimpan</span>
+                      <span className="font-semibold text-emerald-400">{answeredCount} dari {totalQuestions} soal</span>
+                    </div>
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="text-slate-400">Status</span>
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-amber-400">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Menunggu keputusan guru...
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-800 space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowProctorPinForm(prev => !prev)}
+                      className="text-xs text-blue-400 hover:text-blue-300 underline"
+                    >
+                      {showProctorPinForm
+                        ? 'Sembunyikan Opsi Kode Pengawas'
+                        : 'Pengawas di lokasi? Buka opsi Kode Persetujuan Guru'}
+                    </button>
+
+                    {showProctorPinForm && (
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 text-left">
+                        <label className="block text-[11px] font-semibold text-slate-300 uppercase">
+                          Kode Persetujuan Pengawas / Guru
+                        </label>
+                        <input
+                          type="password"
+                          value={proctorPinInput}
+                          onChange={e => setProctorPinInput(e.target.value)}
+                          placeholder="Masukkan kode persetujuan guru..."
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500"
+                        />
+                        {proctorPinError && (
+                          <p className="text-xs text-red-400">{proctorPinError}</p>
+                        )}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleDirectProctorDecision('approved')}
+                            className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 px-3 rounded-lg text-xs transition-all"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>Setujui Lanjut Ujian</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDirectProctorDecision('rejected')}
+                            className="flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-500 text-white font-semibold py-2.5 px-3 rounded-lg text-xs transition-all"
+                          >
+                            <XCircle className="w-4 h-4" />
+                            <span>Tolak &amp; Submit</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1165,6 +1617,39 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
               </div>
 
               <form onSubmit={handleStartExam} className="space-y-6 max-w-lg">
+                {savedSession && (
+                  <div className="bg-blue-600/15 border border-blue-500/40 rounded-2xl p-5 space-y-3">
+                    <div className="flex items-start gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-500/30 text-blue-400 flex items-center justify-center shrink-0">
+                        <RotateCcw className="w-5 h-5" />
+                      </div>
+                      <div className="text-xs space-y-1">
+                        <p className="font-bold text-white text-sm">Sesi Ujian Sebelumnya Tersimpan</p>
+                        <p className="text-slate-300">
+                          <b>{savedSession.studentName}</b> (No. Ujian: {savedSession.studentId}) • Terakhir di <b>Soal #{savedSession.currentIndex + 1}</b> • {Object.keys(savedSession.answers).length} jawaban tersimpan.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={handleResumeSavedSession}
+                        className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2.5 rounded-xl text-xs transition-all shadow-md shadow-emerald-600/20"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>Lanjutkan Ujian</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDiscardSavedSession}
+                        className="px-4 py-2.5 rounded-xl text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 transition-all"
+                      >
+                        Hapus Sesi
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {loginNotice && (
                   <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs p-4 rounded-xl flex items-start gap-2.5">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
@@ -1196,14 +1681,14 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
-                      Nomor Induk Siswa (NIS)
+                      Nomor Ujian
                     </label>
                     <input
                       type="text"
                       required
                       value={studentId}
                       onChange={e => setStudentId(e.target.value)}
-                      placeholder="Contoh: 10492"
+                      placeholder="Contoh: UJ-2026-001"
                       className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500"
                     />
                   </div>
@@ -1239,7 +1724,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
                 <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl text-xs text-slate-400 space-y-1">
                   <p className="font-semibold text-slate-300 mb-1">Ketentuan Ujian CBT:</p>
                   <p>1. Soal tampil satu per satu dilengkapi tombol <b>Sebelumnya</b> &amp; <b>Berikutnya</b>.</p>
-                  <p>2. Nomor &amp; urutan soal diacak secara unik per siswa (berdasarkan NIS).</p>
+                  <p>2. Nomor &amp; urutan soal diacak secara unik per siswa (berdasarkan Nomor Ujian).</p>
                   <p>3. Setiap siswa <b>hanya dapat submit jawaban 1 kali</b>, diikuti tombol Keluar Ujian.</p>
                 </div>
 

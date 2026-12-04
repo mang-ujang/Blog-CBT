@@ -1,5 +1,6 @@
 import { Exam } from '../types';
 import { extractGoogleSheetId, normalizeDriveImageUrl } from './googleFormApi';
+import { computeTeacherPinHash } from './violationApprovalApi';
 
 export type BloggerScriptMode = 'cbt-native' | 'google-form';
 
@@ -28,7 +29,12 @@ export function generateBloggerHTMLSnippet(
   const safeTitle = escapeHtml(exam.title);
   const safeSubject = escapeHtml(exam.subject);
   const safeClass = escapeHtml(exam.className);
-  const maxViolations = Math.min(3, Math.max(1, exam.antiCheat.maxTabSwitches || 3));
+  const maxViolations = Math.min(5, Math.max(1, exam.antiCheat.maxTabSwitches || 3));
+  const requireTeacherApprovalOnLimit = exam.antiCheat.requireTeacherApprovalOnLimit !== false;
+  const teacherUnlockHash = computeTeacherPinHash(
+    exam.id,
+    exam.antiCheat.teacherUnlockCode || 'GURU2026'
+  );
   const googleSheetId = extractGoogleSheetId(exam.googleSheetUrl || '') || '';
   const passingScore = Math.min(100, Math.max(0, Number(exam.passingScore) || 75));
   const preparedQuestions = exam.questions.map(q => ({
@@ -279,6 +285,141 @@ export function generateBloggerHTMLSnippet(
     font-size: 0.8rem;
     cursor: pointer;
     margin-top: 6px;
+  }
+
+  .cbt-resume-box {
+    display: none;
+    background: rgba(37, 99, 235, 0.16);
+    border: 1px solid rgba(59, 130, 246, 0.5);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 14px;
+    text-align: left;
+  }
+
+  .cbt-resume-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+    flex-wrap: wrap;
+  }
+
+  .cbt-resume-btn {
+    flex: 1;
+    background: #10b981 !important;
+    color: #ffffff !important;
+    padding: 10px 14px !important;
+    font-size: 0.88rem !important;
+    margin-top: 0 !important;
+  }
+
+  .cbt-resume-discard {
+    background: #334155 !important;
+    color: #cbd5e1 !important;
+    width: auto !important;
+    padding: 10px 14px !important;
+    font-size: 0.82rem !important;
+    margin-top: 0 !important;
+  }
+
+  .cbt-vlock-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 100001;
+    background: rgba(2, 6, 23, 0.96);
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    box-sizing: border-box;
+  }
+
+  .cbt-vlock-card {
+    background: #1e293b;
+    border: 1px solid rgba(239, 68, 68, 0.55);
+    border-radius: 16px;
+    max-width: 460px;
+    width: 100%;
+    padding: 24px;
+    text-align: center;
+    color: #f8fafc;
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.85);
+  }
+
+  .cbt-vlock-badge {
+    display: inline-block;
+    background: rgba(220, 38, 38, 0.2);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    margin-bottom: 10px;
+  }
+
+  .cbt-vlock-input {
+    width: 100%;
+    padding: 12px 14px;
+    font-size: 0.95rem;
+    background: #0f172a;
+    border: 1px solid #475569;
+    color: #ffffff;
+    border-radius: 10px;
+    margin-top: 10px;
+    text-align: center;
+    box-sizing: border-box;
+  }
+
+  .cbt-vlock-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 12px;
+    flex-wrap: wrap;
+  }
+
+  .cbt-btn-approve {
+    flex: 1;
+    background: #10b981;
+    color: #ffffff;
+    border: none;
+    padding: 11px 14px;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .cbt-btn-reject {
+    flex: 1;
+    background: #dc2626;
+    color: #ffffff;
+    border: none;
+    padding: 11px 14px;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .cbt-btn-continue {
+    width: 100%;
+    background: #10b981;
+    color: #ffffff;
+    border: none;
+    padding: 13px 18px;
+    border-radius: 10px;
+    font-size: 0.95rem;
+    font-weight: 700;
+    cursor: pointer;
+    margin-top: 14px;
+  }
+
+  .cbt-vlock-err {
+    display: none;
+    color: #fca5a5;
+    font-size: 0.8rem;
+    margin-top: 8px;
   }`;
 
   const sharedSheetCheckScript = `  function normalizeNisVal(val) {
@@ -329,12 +470,17 @@ export function generateBloggerHTMLSnippet(
       for (let c = 0; c < cols.length; c++) {
         const label = String((cols[c] && cols[c].label) || '').toLowerCase();
         if (
+          label.indexOf('nomor ujian') !== -1 ||
+          label.indexOf('no ujian') !== -1 ||
+          label.indexOf('no. ujian') !== -1 ||
+          label.indexOf('nomor peserta') !== -1 ||
+          label.indexOf('no peserta') !== -1 ||
+          label.indexOf('no. peserta') !== -1 ||
           label.indexOf('nis') !== -1 ||
           label.indexOf('nomor induk') !== -1 ||
           label.indexOf('no induk') !== -1 ||
           label.indexOf('no. induk') !== -1 ||
           label.indexOf('no absen') !== -1 ||
-          label.indexOf('no peserta') !== -1 ||
           label.indexOf('id siswa') !== -1
         ) {
           nisColIndices.push(c);
@@ -447,11 +593,11 @@ ${sharedHeadStyles}
     <!-- Halaman Login Token Siswa -->
     <div id="cbt-login-screen">
       <h3 style="margin-top:0; color:#f8fafc;">PORTAL UJIAN SEKOLAH</h3>
-      <p style="color:#94a3b8; font-size:0.9rem; margin-bottom:16px;">Masukkan Nama Lengkap, NIS, dan Token Ujian yang diberikan oleh Pengawas/Guru.</p>
+      <p style="color:#94a3b8; font-size:0.9rem; margin-bottom:16px;">Masukkan Nama Lengkap, Nomor Ujian, dan Token Ujian yang diberikan oleh Pengawas/Guru.</p>
       <div id="cbt-login-notice" class="cbt-notice-box"></div>
       <div id="cbt-login-error" class="cbt-error-box"></div>
       <input type="text" id="student-name" placeholder="Nama Lengkap Siswa" required />
-      <input type="text" id="student-id" placeholder="Nomor Induk Siswa (NIS)" required />
+      <input type="text" id="student-id" placeholder="Nomor Ujian" required />
       <input type="text" id="exam-token-input" placeholder="MASUKKAN TOKEN" style="text-transform: uppercase; letter-spacing: 2px;" required />
       <button type="button" id="btn-start-exam" onclick="startCbtExam()">MULAI UJIAN SEKARANG</button>
     </div>
@@ -479,6 +625,32 @@ ${sharedHeadStyles}
   </div>
 </div>
 
+<!-- Overlay Kunci Pelanggaran Tab — Menunggu Persetujuan / Penolakan Guru -->
+<div class="cbt-vlock-overlay" id="cbt-vlock-overlay">
+  <div class="cbt-vlock-card">
+    <div id="cbt-vlock-pending">
+      <span class="cbt-vlock-badge" id="cbt-vlock-badge">Pelanggaran Tab: ${maxViolations} / ${maxViolations}</span>
+      <h3 style="margin:0 0 8px 0; font-size:1.1rem; color:#ffffff;">Ujian Dijeda — Menunggu Persetujuan Guru</h3>
+      <p style="margin:0; font-size:0.84rem; color:#cbd5e1; line-height:1.5;">
+        Batas pelanggaran membuka tab/window telah tercapai. Ujian <b>belum ditutup</b>. Panggil Guru/Pengawas untuk memasukkan kode persetujuan agar dapat melanjutkan ujian atau menolak &amp; menutup ujian.
+      </p>
+      <input type="password" id="cbt-teacher-pin" class="cbt-vlock-input" placeholder="Masukkan Kode Persetujuan Guru / Pengawas" />
+      <div id="cbt-vlock-err" class="cbt-vlock-err"></div>
+      <div class="cbt-vlock-actions">
+        <button type="button" class="cbt-btn-approve" onclick="handleTeacherDecision('approve')">✓ Setujui Lanjut Ujian</button>
+        <button type="button" class="cbt-btn-reject" onclick="handleTeacherDecision('reject')">✕ Tolak &amp; Tutup Ujian</button>
+      </div>
+    </div>
+    <div id="cbt-vlock-approved" style="display:none;">
+      <h3 style="margin:0 0 8px 0; font-size:1.15rem; color:#34d399;">Guru Menyetujui Anda Melanjutkan Ujian!</h3>
+      <p style="margin:0; font-size:0.85rem; color:#cbd5e1; line-height:1.5;">
+        Izin melanjutkan ujian telah disetujui oleh guru. Mohon tidak berpindah tab atau window lain lagi.
+      </p>
+      <button type="button" class="cbt-btn-continue" onclick="studentResumeAfterApproval()">▶ Lanjutkan Ujian</button>
+    </div>
+  </div>
+</div>
+
 <script>
   const CBT_CONFIG = {
     examId: ${serializeForScript(exam.id)},
@@ -490,6 +662,8 @@ ${sharedHeadStyles}
     allowFullscreen: ${exam.antiCheat.fullscreen},
     detectTabSwitch: ${exam.antiCheat.detectTabSwitch},
     maxViolations: ${maxViolations},
+    requireTeacherApprovalOnLimit: ${requireTeacherApprovalOnLimit},
+    teacherUnlockHash: ${teacherUnlockHash},
     blockRightClick: ${exam.antiCheat.blockRightClick},
     blockCopy: ${exam.antiCheat.blockCopyPaste},
     keepAwake: ${exam.antiCheat.keepAwake}
@@ -500,7 +674,17 @@ ${sharedHeadStyles}
   let violationCount = 0;
   let lastViolationAt = 0;
   let currentStudentId = '';
+  let isViolationLocked = false;
   let antiCheatInitialized = false;
+
+  function hashSeed(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
 
   function showLoginError(msg) {
     const noticeEl = document.getElementById('cbt-login-notice');
@@ -567,7 +751,7 @@ ${sharedSheetCheckScript}
       const tokenInput = document.getElementById('exam-token-input').value.trim().toUpperCase();
 
       if (!name || !id) {
-        showLoginError('Mohon masukkan Nama Lengkap dan NIS terlebih dahulu.');
+        showLoginError('Mohon masukkan Nama Lengkap dan Nomor Ujian terlebih dahulu.');
         return;
       }
       if (tokenInput !== CBT_CONFIG.token.toUpperCase()) {
@@ -579,7 +763,7 @@ ${sharedSheetCheckScript}
       let alreadyDone = false;
       try { alreadyDone = localStorage.getItem(storageKey) === '1'; } catch (e) {}
       if (alreadyDone) {
-        showLoginError('NIS ' + id + ' sudah pernah mengerjakan ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.');
+        showLoginError('Nomor Ujian ' + id + ' sudah pernah mengerjakan ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.');
         return;
       }
 
@@ -595,7 +779,7 @@ ${sharedSheetCheckScript}
         }
         if (inSheets) {
           try { localStorage.setItem(storageKey, '1'); } catch (e) {}
-          showLoginError('NIS ' + id + ' sudah tercatat mengirimkan jawaban di Google Form / Google Sheets. Anda tidak dapat mengikuti ujian lebih dari 1 kali.');
+          showLoginError('Nomor Ujian ' + id + ' sudah tercatat mengirimkan jawaban di Google Form / Google Sheets. Anda tidak dapat mengikuti ujian lebih dari 1 kali.');
           return;
         }
       }
@@ -637,6 +821,8 @@ ${sharedSheetCheckScript}
   function closeExamToLogin(noticeMsg) {
     clearInterval(timerInterval);
     timerInterval = null;
+    isViolationLocked = false;
+    document.getElementById('cbt-vlock-overlay').style.display = 'none';
     document.getElementById('cbt-fs-overlay').style.display = 'none';
     document.getElementById('violation-alert').style.display = 'none';
     if (document.fullscreenElement && document.exitFullscreen) {
@@ -656,7 +842,7 @@ ${sharedSheetCheckScript}
     document.getElementById('student-id').value = '';
     document.getElementById('exam-token-input').value = '';
 
-    showLoginNotice(noticeMsg || 'Ujian telah ditutup dan kembali ke halaman login. Setiap NIS hanya dapat mengikuti ujian 1 (satu) kali.');
+    showLoginNotice(noticeMsg || 'Ujian telah ditutup dan kembali ke halaman login. Setiap Nomor Ujian hanya dapat mengikuti ujian 1 (satu) kali.');
     const container = document.getElementById('cbt-container');
     if (container) container.scrollTop = 0;
     updateFullscreenUi();
@@ -666,12 +852,13 @@ ${sharedSheetCheckScript}
     if (currentStudentId) {
       try { localStorage.setItem('cbt_done_' + CBT_CONFIG.examId + '_' + normalizeNisVal(currentStudentId), '1'); } catch (e) {}
     }
-    closeExamToLogin('Ujian telah ditutup dan sesi untuk NIS sebelumnya telah dikunci (1 kali pengerjaan).');
+    closeExamToLogin('Ujian telah ditutup dan sesi untuk Nomor Ujian sebelumnya telah dikunci (1 kali pengerjaan).');
   }
 
   function startTimer() {
     clearInterval(timerInterval);
     timerInterval = setInterval(function() {
+      if (isViolationLocked) return;
       remainingTime--;
       const mins = Math.max(0, Math.floor(remainingTime / 60));
       const secs = Math.max(0, remainingTime % 60);
@@ -686,8 +873,55 @@ ${sharedSheetCheckScript}
     }, 1000);
   }
 
+  function openViolationLockModal() {
+    isViolationLocked = true;
+    clearInterval(timerInterval);
+    timerInterval = null;
+    document.getElementById('cbt-fs-overlay').style.display = 'none';
+    document.getElementById('cbt-vlock-badge').textContent = 'Pelanggaran Tab: ' + violationCount + ' / ' + CBT_CONFIG.maxViolations;
+    document.getElementById('cbt-teacher-pin').value = '';
+    document.getElementById('cbt-vlock-err').style.display = 'none';
+    document.getElementById('cbt-vlock-pending').style.display = 'block';
+    document.getElementById('cbt-vlock-approved').style.display = 'none';
+    document.getElementById('cbt-vlock-overlay').style.display = 'flex';
+  }
+
+  function handleTeacherDecision(action) {
+    const pinVal = document.getElementById('cbt-teacher-pin').value.trim().toUpperCase();
+    const errEl = document.getElementById('cbt-vlock-err');
+    const computed = hashSeed(CBT_CONFIG.examId + '::pin::' + pinVal);
+    if (computed !== CBT_CONFIG.teacherUnlockHash) {
+      errEl.textContent = 'Kode Persetujuan Guru salah! Periksa kode pada Dashboard Guru.';
+      errEl.style.display = 'block';
+      return;
+    }
+    errEl.style.display = 'none';
+    if (action === 'approve') {
+      document.getElementById('cbt-vlock-pending').style.display = 'none';
+      document.getElementById('cbt-vlock-approved').style.display = 'block';
+    } else {
+      document.getElementById('cbt-vlock-overlay').style.display = 'none';
+      isViolationLocked = false;
+      finishAndExit();
+    }
+  }
+
+  function studentResumeAfterApproval() {
+    violationCount = 0;
+    lastViolationAt = 0;
+    isViolationLocked = false;
+    document.getElementById('violation-alert').style.display = 'none';
+    document.getElementById('cbt-vlock-overlay').style.display = 'none';
+    startTimer();
+    if (CBT_CONFIG.allowFullscreen) {
+      restoreFullscreen();
+    } else {
+      requestWakeLock();
+    }
+  }
+
   function recordViolation() {
-    if (!CBT_CONFIG.detectTabSwitch) return;
+    if (!CBT_CONFIG.detectTabSwitch || isViolationLocked) return;
     if (document.getElementById('cbt-exam-area').style.display !== 'block') return;
     const now = Date.now();
     if (now - lastViolationAt < 1500) return;
@@ -699,13 +933,24 @@ ${sharedSheetCheckScript}
     document.getElementById('violation-count').textContent = String(remaining);
     document.getElementById('violation-alert').style.display = 'block';
     if (violationCount >= CBT_CONFIG.maxViolations) {
-      finishAndExit();
+      if (CBT_CONFIG.requireTeacherApprovalOnLimit) {
+        openViolationLockModal();
+      } else {
+        finishAndExit();
+      }
     }
   }
 
   function initAntiCheat() {
     if (antiCheatInitialized) return;
     antiCheatInitialized = true;
+
+    window.addEventListener('beforeunload', function(e) {
+      const isExamOpen = document.getElementById('cbt-exam-area').style.display === 'block';
+      if (!isExamOpen) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
 
     if (CBT_CONFIG.blockRightClick) {
       document.addEventListener('contextmenu', function(e) { e.preventDefault(); });
@@ -723,7 +968,7 @@ ${sharedSheetCheckScript}
       } else {
         requestWakeLock();
         updateFullscreenUi();
-        if (CBT_CONFIG.allowFullscreen && !document.fullscreenElement) {
+        if (CBT_CONFIG.allowFullscreen && !document.fullscreenElement && !isViolationLocked) {
           document.getElementById('cbt-fs-overlay').style.display = 'flex';
         }
       }
@@ -739,7 +984,7 @@ ${sharedSheetCheckScript}
     document.addEventListener('fullscreenchange', function() {
       const isExamOpen = document.getElementById('cbt-exam-area').style.display === 'block';
       updateFullscreenUi();
-      if (isExamOpen && CBT_CONFIG.allowFullscreen && !document.fullscreenElement) {
+      if (isExamOpen && CBT_CONFIG.allowFullscreen && !document.fullscreenElement && !isViolationLocked) {
         document.getElementById('cbt-fs-overlay').style.display = 'flex';
       }
     });
@@ -1059,10 +1304,18 @@ ${sharedHeadStyles}
     <div id="cbt-login-screen">
       <h3 style="margin-top:0; color:#f8fafc;">PORTAL UJIAN SEKOLAH</h3>
       <p style="color:#94a3b8; font-size:0.9rem; margin-bottom:16px;">Soal tampil satu per satu &amp; nomor diacak unik per siswa. Jawaban hanya dapat disubmit 1 kali.</p>
+      <div id="cbt-resume-box" class="cbt-resume-box">
+        <div style="font-weight:700; color:#ffffff; font-size:0.9rem; margin-bottom:4px;">Sesi Ujian Sebelumnya Tersimpan</div>
+        <div id="cbt-resume-info" style="font-size:0.82rem; color:#cbd5e1; line-height:1.45;"></div>
+        <div class="cbt-resume-actions">
+          <button type="button" class="cbt-resume-btn" onclick="resumeSavedExam()">▶ Lanjutkan Ujian</button>
+          <button type="button" class="cbt-resume-discard" onclick="discardSavedSession()">Hapus Sesi</button>
+        </div>
+      </div>
       <div id="cbt-login-notice" class="cbt-notice-box"></div>
       <div id="cbt-login-error" class="cbt-error-box"></div>
       <input type="text" id="student-name" placeholder="Nama Lengkap Siswa" required />
-      <input type="text" id="student-id" placeholder="Nomor Induk Siswa (NIS)" required />
+      <input type="text" id="student-id" placeholder="Nomor Ujian" required />
       <input type="text" id="student-class" placeholder="Kelas (Contoh: XII IPA 1)" required />
       <input type="text" id="exam-token-input" placeholder="MASUKKAN TOKEN" style="text-transform: uppercase; letter-spacing: 2px;" required />
       <button type="button" id="btn-start-exam" onclick="startCbtExam()">MULAI UJIAN SEKARANG</button>
@@ -1118,7 +1371,7 @@ ${sharedHeadStyles}
           <div id="res-name" style="font-weight:bold; margin-top:4px;"></div>
         </div>
         <div class="cbt-result-box">
-          <div style="font-size:0.75rem; color:#94a3b8;">NIS</div>
+          <div style="font-size:0.75rem; color:#94a3b8;">Nomor Ujian</div>
           <div id="res-nis" style="font-weight:bold; margin-top:4px;"></div>
         </div>
         <div class="cbt-result-box">
@@ -1148,6 +1401,32 @@ ${sharedHeadStyles}
   </div>
 </div>
 
+<!-- Overlay Kunci Pelanggaran Tab — Menunggu Persetujuan / Penolakan Guru -->
+<div class="cbt-vlock-overlay" id="cbt-vlock-overlay">
+  <div class="cbt-vlock-card">
+    <div id="cbt-vlock-pending">
+      <span class="cbt-vlock-badge" id="cbt-vlock-badge">Pelanggaran Tab: ${maxViolations} / ${maxViolations}</span>
+      <h3 style="margin:0 0 8px 0; font-size:1.1rem; color:#ffffff;">Ujian Dijeda — Menunggu Persetujuan Guru</h3>
+      <p style="margin:0; font-size:0.84rem; color:#cbd5e1; line-height:1.5;">
+        Batas pelanggaran membuka tab/window telah tercapai. Ujian <b>belum disubmit</b> &amp; seluruh jawaban Anda tetap aman. Panggil Guru/Pengawas untuk menyetujui kelanjutan ujian atau menolak &amp; mengirim jawaban.
+      </p>
+      <input type="password" id="cbt-teacher-pin" class="cbt-vlock-input" placeholder="Masukkan Kode Persetujuan Guru / Pengawas" />
+      <div id="cbt-vlock-err" class="cbt-vlock-err"></div>
+      <div class="cbt-vlock-actions">
+        <button type="button" class="cbt-btn-approve" onclick="handleTeacherDecision('approve')">✓ Setujui Lanjut Ujian</button>
+        <button type="button" class="cbt-btn-reject" onclick="handleTeacherDecision('reject')">✕ Tolak &amp; Submit Jawaban</button>
+      </div>
+    </div>
+    <div id="cbt-vlock-approved" style="display:none;">
+      <h3 style="margin:0 0 8px 0; font-size:1.15rem; color:#34d399;">Guru Menyetujui Anda Melanjutkan Ujian!</h3>
+      <p style="margin:0; font-size:0.85rem; color:#cbd5e1; line-height:1.5;">
+        Permintaan Anda telah disetujui oleh guru. Jawaban sebelumnya tetap aman tersimpan. Mohon tidak berpindah tab atau aplikasi lain lagi.
+      </p>
+      <button type="button" class="cbt-btn-continue" onclick="studentResumeAfterApproval()">▶ Lanjutkan Ujian</button>
+    </div>
+  </div>
+</div>
+
 <script>
   const CBT_CONFIG = {
     examId: ${serializeForScript(exam.id)},
@@ -1164,6 +1443,8 @@ ${sharedHeadStyles}
     allowFullscreen: ${exam.antiCheat.fullscreen},
     detectTabSwitch: ${exam.antiCheat.detectTabSwitch},
     maxViolations: ${maxViolations},
+    requireTeacherApprovalOnLimit: ${requireTeacherApprovalOnLimit},
+    teacherUnlockHash: ${teacherUnlockHash},
     blockRightClick: ${exam.antiCheat.blockRightClick},
     blockCopy: ${exam.antiCheat.blockCopyPaste},
     keepAwake: ${exam.antiCheat.keepAwake},
@@ -1172,6 +1453,7 @@ ${sharedHeadStyles}
   };
 
   let remainingTime = CBT_CONFIG.durationSeconds;
+  let examStartedAt = 0;
   let timerInterval = null;
   let violationCount = 0;
   let lastViolationAt = 0;
@@ -1180,7 +1462,9 @@ ${sharedHeadStyles}
   let studentAnswers = {};
   let currentStudent = { name: '', id: '', className: '' };
   let isSubmitted = false;
+  let isViolationLocked = false;
   let antiCheatInitialized = false;
+  let cachedSavedSession = null;
 
   /* Deterministic Hash + Mulberry32 PRNG agar urutan soal unik per siswa (NIS) */
   function hashSeed(str) {
@@ -1279,6 +1563,138 @@ ${sharedSheetCheckScript}
     updateFullscreenUi();
   }
 
+  function getSessionStorageKey() {
+    return 'cbt_session_' + CBT_CONFIG.examId;
+  }
+
+  function saveActiveSession() {
+    if (isSubmitted || !currentStudent.id || !examStartedAt) return;
+    try {
+      const payload = {
+        student: currentStudent,
+        answers: studentAnswers,
+        currentIndex: currentIndex,
+        startedAt: examStartedAt,
+        violationCount: violationCount,
+        isLocked: isViolationLocked
+      };
+      localStorage.setItem(getSessionStorageKey(), JSON.stringify(payload));
+    } catch (e) {}
+  }
+
+  function clearActiveSession() {
+    cachedSavedSession = null;
+    try { localStorage.removeItem(getSessionStorageKey()); } catch (e) {}
+    const box = document.getElementById('cbt-resume-box');
+    if (box) box.style.display = 'none';
+  }
+
+  function checkSavedSession() {
+    const box = document.getElementById('cbt-resume-box');
+    const info = document.getElementById('cbt-resume-info');
+    if (!box || !info) return;
+    cachedSavedSession = null;
+    try {
+      const raw = localStorage.getItem(getSessionStorageKey());
+      if (!raw) {
+        box.style.display = 'none';
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.student || !parsed.student.id || !parsed.startedAt) {
+        box.style.display = 'none';
+        return;
+      }
+      const doneKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + normalizeNisVal(parsed.student.id);
+      if (localStorage.getItem(doneKey) === '1') {
+        localStorage.removeItem(getSessionStorageKey());
+        box.style.display = 'none';
+        return;
+      }
+      cachedSavedSession = parsed;
+      const savedAnsCount = parsed.answers && typeof parsed.answers === 'object' ? Object.keys(parsed.answers).length : 0;
+      const elapsed = Math.max(0, Math.floor((Date.now() - parsed.startedAt) / 1000));
+      const leftMins = Math.max(0, Math.ceil((CBT_CONFIG.durationSeconds - elapsed) / 60));
+      info.textContent =
+        parsed.student.name + ' (No. Ujian: ' + parsed.student.id + ') • Terakhir di Soal #' + ((parsed.currentIndex || 0) + 1) +
+        ' • ' + savedAnsCount + ' jawaban tersimpan • Sisa waktu ~' + leftMins + ' menit.';
+      box.style.display = 'block';
+    } catch (e) {
+      box.style.display = 'none';
+    }
+  }
+
+  function discardSavedSession() {
+    clearActiveSession();
+  }
+
+  function resumeSavedExam() {
+    if (!cachedSavedSession || !cachedSavedSession.student || !cachedSavedSession.student.id) return;
+    const saved = cachedSavedSession;
+    currentStudent = {
+      name: String(saved.student.name || ''),
+      id: String(saved.student.id || ''),
+      className: String(saved.student.className || '')
+    };
+    studentQuestions = CBT_CONFIG.shuffleQuestions
+      ? shuffleForStudent(CBT_CONFIG.questions, CBT_CONFIG.examId, currentStudent.id)
+      : CBT_CONFIG.questions.slice();
+    currentIndex = Math.min(Math.max(0, Number(saved.currentIndex) || 0), Math.max(0, studentQuestions.length - 1));
+    studentAnswers = saved.answers && typeof saved.answers === 'object' ? saved.answers : {};
+    examStartedAt = Number(saved.startedAt) || Date.now();
+    violationCount = Math.max(0, Number(saved.violationCount) || 0);
+    isSubmitted = false;
+    isViolationLocked = Boolean(saved.isLocked);
+
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - examStartedAt) / 1000));
+    remainingTime = CBT_CONFIG.durationSeconds - elapsedSec;
+
+    const packetCode = hashSeed(CBT_CONFIG.examId + '::' + currentStudent.id.toLowerCase()).toString(36).toUpperCase().slice(0, 4);
+    document.getElementById('cbt-student-meta').textContent =
+      'Siswa: ' + currentStudent.name + ' (No. Ujian: ' + currentStudent.id + ' - ' + currentStudent.className + ')' +
+      (CBT_CONFIG.shuffleQuestions ? ' | Paket Acak: #' + packetCode : '');
+    document.getElementById('cbt-login-error').style.display = 'none';
+    document.getElementById('cbt-login-notice').style.display = 'none';
+    document.getElementById('cbt-login-screen').style.display = 'none';
+    document.getElementById('cbt-result-screen').style.display = 'none';
+    document.getElementById('cbt-exam-area').style.display = 'block';
+
+    if (remainingTime <= 0) {
+      renderQuestion();
+      submitCbtExam();
+      return;
+    }
+
+    const mins = Math.max(0, Math.floor(remainingTime / 60));
+    const secs = Math.max(0, remainingTime % 60);
+    document.getElementById('time-remaining').textContent = String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
+    document.getElementById('timer-display').style.color = remainingTime <= 300 ? '#ef4444' : '#f59e0b';
+
+    if (violationCount > 0) {
+      document.getElementById('violation-used').textContent = String(violationCount);
+      document.getElementById('violation-count').textContent = String(Math.max(0, CBT_CONFIG.maxViolations - violationCount));
+      document.getElementById('violation-alert').style.display = 'block';
+    } else {
+      document.getElementById('violation-alert').style.display = 'none';
+    }
+
+    renderQuestion();
+    initAntiCheat();
+    if (isViolationLocked) {
+      openViolationLockModal();
+    } else {
+      if (CBT_CONFIG.allowFullscreen) {
+        const docEl = document.documentElement;
+        const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+        if (req) {
+          Promise.resolve(req.call(docEl)).catch(function(){}).finally(updateFullscreenUi);
+        }
+      }
+      requestWakeLock();
+      startTimer();
+    }
+  }
+
   async function startCbtExam() {
     const btn = document.getElementById('btn-start-exam');
     try {
@@ -1288,7 +1704,7 @@ ${sharedSheetCheckScript}
       const tokenInput = document.getElementById('exam-token-input').value.trim().toUpperCase();
 
       if (!name || !id || !className) {
-        showLoginError('Mohon masukkan Nama Lengkap, NIS, dan Kelas terlebih dahulu.');
+        showLoginError('Mohon masukkan Nama Lengkap, Nomor Ujian, dan Kelas terlebih dahulu.');
         return;
       }
       if (tokenInput !== CBT_CONFIG.token.toUpperCase()) {
@@ -1300,7 +1716,7 @@ ${sharedSheetCheckScript}
       let alreadyDone = false;
       try { alreadyDone = localStorage.getItem(storageKey) === '1'; } catch (e) {}
       if (alreadyDone) {
-        showLoginError('NIS ' + id + ' sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.');
+        showLoginError('Nomor Ujian ' + id + ' sudah pernah mengirimkan jawaban untuk ujian ini. Setiap siswa hanya dapat mengikuti ujian 1 (satu) kali.');
         return;
       }
 
@@ -1321,7 +1737,7 @@ ${sharedSheetCheckScript}
         }
         if (inSheets) {
           try { localStorage.setItem(storageKey, '1'); } catch (e) {}
-          showLoginError('NIS ' + id + ' sudah tercatat mengirimkan jawaban di Google Form / Google Sheets. Anda tidak dapat mengikuti ujian lebih dari 1 kali.');
+          showLoginError('Nomor Ujian ' + id + ' sudah tercatat mengirimkan jawaban di Google Form / Google Sheets. Anda tidak dapat mengikuti ujian lebih dari 1 kali.');
           return;
         }
       }
@@ -1333,6 +1749,8 @@ ${sharedSheetCheckScript}
       currentIndex = 0;
       studentAnswers = {};
       isSubmitted = false;
+      isViolationLocked = false;
+      examStartedAt = Date.now();
       remainingTime = CBT_CONFIG.durationSeconds;
       violationCount = 0;
       lastViolationAt = 0;
@@ -1345,7 +1763,7 @@ ${sharedSheetCheckScript}
 
       const packetCode = hashSeed(CBT_CONFIG.examId + '::' + id.toLowerCase()).toString(36).toUpperCase().slice(0, 4);
       document.getElementById('cbt-student-meta').textContent =
-        'Siswa: ' + name + ' (NIS: ' + id + ' - ' + className + ')' +
+        'Siswa: ' + name + ' (No. Ujian: ' + id + ' - ' + className + ')' +
         (CBT_CONFIG.shuffleQuestions ? ' | Paket Acak: #' + packetCode : '');
 
       document.getElementById('cbt-login-screen').style.display = 'none';
@@ -1360,6 +1778,7 @@ ${sharedSheetCheckScript}
         }
       }
 
+      saveActiveSession();
       renderQuestion();
       requestWakeLock();
       startTimer();
@@ -1443,6 +1862,7 @@ ${sharedSheetCheckScript}
         (idx === currentIndex ? ' active' : (isAnswered(item) ? ' answered' : ''));
       btn.onclick = function() {
         currentIndex = idx;
+        saveActiveSession();
         renderQuestion();
       };
       grid.appendChild(btn);
@@ -1463,6 +1883,7 @@ ${sharedSheetCheckScript}
       input.style.cssText = 'width:100%;padding:12px 14px;border-radius:10px;border:1px solid #475569;background:#1e293b;color:#fff;font-size:0.95rem;box-sizing:border-box;';
       input.oninput = function(e) {
         studentAnswers[q.id] = e.target.value;
+        saveActiveSession();
       };
       optList.appendChild(input);
     } else if (qType === 'checkbox') {
@@ -1477,6 +1898,7 @@ ${sharedSheetCheckScript}
           if (pos === -1) cur.push(optIdx);
           else cur.splice(pos, 1);
           studentAnswers[q.id] = cur;
+          saveActiveSession();
           renderQuestion();
         };
 
@@ -1498,6 +1920,7 @@ ${sharedSheetCheckScript}
         item.className = 'cbt-option-item' + (isSelected ? ' selected' : '');
         item.onclick = function() {
           studentAnswers[q.id] = optIdx;
+          saveActiveSession();
           renderQuestion();
         };
 
@@ -1524,6 +1947,7 @@ ${sharedSheetCheckScript}
   function goPrevQuestion() {
     if (currentIndex > 0) {
       currentIndex--;
+      saveActiveSession();
       renderQuestion();
     }
   }
@@ -1531,6 +1955,7 @@ ${sharedSheetCheckScript}
   function goNextQuestion() {
     if (currentIndex < studentQuestions.length - 1) {
       currentIndex++;
+      saveActiveSession();
       renderQuestion();
     }
   }
@@ -1538,8 +1963,11 @@ ${sharedSheetCheckScript}
   function submitCbtExam() {
     if (isSubmitted) return;
     isSubmitted = true;
+    isViolationLocked = false;
     clearInterval(timerInterval);
     timerInterval = null;
+    clearActiveSession();
+    document.getElementById('cbt-vlock-overlay').style.display = 'none';
 
     /* Kirim real-time ke Google Form (/formResponse) -> Google Sheets jika tertaut */
     if (CBT_CONFIG.formActionUrl) {
@@ -1642,9 +2070,12 @@ ${sharedSheetCheckScript}
   function closeExamToLogin() {
     clearInterval(timerInterval);
     timerInterval = null;
+    isViolationLocked = false;
+    clearActiveSession();
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(function(){});
     }
+    document.getElementById('cbt-vlock-overlay').style.display = 'none';
     document.getElementById('cbt-fs-overlay').style.display = 'none';
     document.getElementById('violation-alert').style.display = 'none';
     document.getElementById('cbt-exam-area').style.display = 'none';
@@ -1652,6 +2083,7 @@ ${sharedSheetCheckScript}
     document.getElementById('cbt-login-screen').style.display = 'block';
 
     remainingTime = CBT_CONFIG.durationSeconds;
+    examStartedAt = 0;
     violationCount = 0;
     lastViolationAt = 0;
     studentQuestions = [];
@@ -1670,7 +2102,8 @@ ${sharedSheetCheckScript}
     document.getElementById('student-class').value = '';
     document.getElementById('exam-token-input').value = '';
 
-    showLoginNotice('Ujian telah ditutup & jawaban telah tersimpan. Halaman kembali ke login (setiap NIS hanya dapat mengikuti ujian 1 kali).');
+    showLoginNotice('Ujian telah ditutup & jawaban telah tersimpan. Halaman kembali ke login (setiap Nomor Ujian hanya dapat mengikuti ujian 1 kali).');
+    checkSavedSession();
     const container = document.getElementById('cbt-container');
     if (container) container.scrollTop = 0;
     updateFullscreenUi();
@@ -1679,6 +2112,7 @@ ${sharedSheetCheckScript}
   function startTimer() {
     clearInterval(timerInterval);
     timerInterval = setInterval(function() {
+      if (isViolationLocked) return;
       remainingTime--;
       const mins = Math.max(0, Math.floor(remainingTime / 60));
       const secs = Math.max(0, remainingTime % 60);
@@ -1693,8 +2127,57 @@ ${sharedSheetCheckScript}
     }, 1000);
   }
 
+  function openViolationLockModal() {
+    isViolationLocked = true;
+    clearInterval(timerInterval);
+    timerInterval = null;
+    saveActiveSession();
+    document.getElementById('cbt-fs-overlay').style.display = 'none';
+    document.getElementById('cbt-vlock-badge').textContent = 'Pelanggaran Tab: ' + violationCount + ' / ' + CBT_CONFIG.maxViolations;
+    document.getElementById('cbt-teacher-pin').value = '';
+    document.getElementById('cbt-vlock-err').style.display = 'none';
+    document.getElementById('cbt-vlock-pending').style.display = 'block';
+    document.getElementById('cbt-vlock-approved').style.display = 'none';
+    document.getElementById('cbt-vlock-overlay').style.display = 'flex';
+  }
+
+  function handleTeacherDecision(action) {
+    const pinVal = document.getElementById('cbt-teacher-pin').value.trim().toUpperCase();
+    const errEl = document.getElementById('cbt-vlock-err');
+    const computed = hashSeed(CBT_CONFIG.examId + '::pin::' + pinVal);
+    if (computed !== CBT_CONFIG.teacherUnlockHash) {
+      errEl.textContent = 'Kode Persetujuan Guru salah! Periksa kode pada Dashboard Guru.';
+      errEl.style.display = 'block';
+      return;
+    }
+    errEl.style.display = 'none';
+    if (action === 'approve') {
+      document.getElementById('cbt-vlock-pending').style.display = 'none';
+      document.getElementById('cbt-vlock-approved').style.display = 'block';
+    } else {
+      document.getElementById('cbt-vlock-overlay').style.display = 'none';
+      isViolationLocked = false;
+      submitCbtExam();
+    }
+  }
+
+  function studentResumeAfterApproval() {
+    violationCount = 0;
+    lastViolationAt = 0;
+    isViolationLocked = false;
+    document.getElementById('violation-alert').style.display = 'none';
+    document.getElementById('cbt-vlock-overlay').style.display = 'none';
+    saveActiveSession();
+    startTimer();
+    if (CBT_CONFIG.allowFullscreen) {
+      restoreFullscreen();
+    } else {
+      requestWakeLock();
+    }
+  }
+
   function recordViolation() {
-    if (!CBT_CONFIG.detectTabSwitch) return;
+    if (!CBT_CONFIG.detectTabSwitch || isViolationLocked) return;
     if (isSubmitted || document.getElementById('cbt-exam-area').style.display !== 'block') return;
     const now = Date.now();
     if (now - lastViolationAt < 1500) return;
@@ -1705,14 +2188,26 @@ ${sharedSheetCheckScript}
     document.getElementById('violation-used').textContent = String(violationCount);
     document.getElementById('violation-count').textContent = String(remaining);
     document.getElementById('violation-alert').style.display = 'block';
+    saveActiveSession();
     if (violationCount >= CBT_CONFIG.maxViolations) {
-      submitCbtExam();
+      if (CBT_CONFIG.requireTeacherApprovalOnLimit) {
+        openViolationLockModal();
+      } else {
+        submitCbtExam();
+      }
     }
   }
 
   function initAntiCheat() {
     if (antiCheatInitialized) return;
     antiCheatInitialized = true;
+
+    window.addEventListener('beforeunload', function(e) {
+      const isExamOpen = !isSubmitted && document.getElementById('cbt-exam-area').style.display === 'block';
+      if (!isExamOpen) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
 
     if (CBT_CONFIG.blockRightClick) {
       document.addEventListener('contextmenu', function(e) { e.preventDefault(); });
@@ -1730,7 +2225,7 @@ ${sharedSheetCheckScript}
       } else {
         requestWakeLock();
         updateFullscreenUi();
-        if (CBT_CONFIG.allowFullscreen && !document.fullscreenElement) {
+        if (CBT_CONFIG.allowFullscreen && !document.fullscreenElement && !isViolationLocked) {
           document.getElementById('cbt-fs-overlay').style.display = 'flex';
         }
       }
@@ -1745,11 +2240,13 @@ ${sharedSheetCheckScript}
     document.addEventListener('fullscreenchange', function() {
       const isExamOpen = !isSubmitted && document.getElementById('cbt-exam-area').style.display === 'block';
       updateFullscreenUi();
-      if (isExamOpen && CBT_CONFIG.allowFullscreen && !document.fullscreenElement) {
+      if (isExamOpen && CBT_CONFIG.allowFullscreen && !document.fullscreenElement && !isViolationLocked) {
         document.getElementById('cbt-fs-overlay').style.display = 'flex';
       }
     });
   }
+
+  checkSavedSession();
 </script>
 `;
 }

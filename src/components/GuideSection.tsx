@@ -36,7 +36,7 @@ export const GuideSection: React.FC = () => {
           </p>
           <p className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 mt-1 shrink-0" />
-            <span>Wajibkan pertanyaan untuk <b>Nama Lengkap</b> dan <b>Nomor Induk Siswa (NIS)</b>.</span>
+            <span>Wajibkan pertanyaan untuk <b>Nama Lengkap</b> dan <b>Nomor Ujian</b>.</span>
           </p>
           <p className="flex items-start gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 mt-1 shrink-0" />

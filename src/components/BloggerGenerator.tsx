@@ -93,7 +93,7 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Menampilkan soal satu per satu + gambar tersemat permanen, acak nomor per siswa (NIS), tampilan Nilai &amp; Jumlah Benar setelah Submit, cek 1x submit ke Google Sheets, serta tombol Tutup Ujian kembali ke login.
+              Menampilkan soal satu per satu + gambar tersemat permanen, acak nomor per siswa (Nomor Ujian), tampilan Nilai &amp; Jumlah Benar setelah Submit, cek 1x submit ke Google Sheets, serta tombol Tutup Ujian kembali ke login.
             </p>
           </button>
 
@@ -235,7 +235,7 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
                 </div>
                 {hasRealSheetId ? (
                   <p className="text-emerald-300 leading-relaxed">
-                    Aktif! Sebelum login, Blogspot otomatis mengecek NIS di <b>Google Sheets</b>. Pastikan akses Sheet diatur ke <b>Siapa saja yang memiliki link &rarr; Pelihat</b>.
+                    Aktif! Sebelum login, Blogspot otomatis mengecek Nomor Ujian di <b>Google Sheets</b>. Pastikan akses Sheet diatur ke <b>Siapa saja yang memiliki link &rarr; Pelihat</b>.
                   </p>
                 ) : (
                   <p className="text-amber-300 leading-relaxed">

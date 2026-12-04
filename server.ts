@@ -1,5 +1,6 @@
 import express from 'express';
 import type { Request, Response } from 'express';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -310,7 +311,7 @@ function normalizeIdentifier(value: string): string {
 
 function isNisHeader(header: string): boolean {
   const h = normalizeIdentifier(header);
-  return /\b(nis|nisn|nomor\s*induk|no\.?\s*(induk|absen|peserta|ujian))\b/.test(h);
+  return /\b(nis|nisn|nomor\s*(induk|ujian|peserta|absen)|no\.?\s*(induk|absen|peserta|ujian))\b/.test(h);
 }
 
 async function fetchGoogleSheetCsv(sheetId: string): Promise<{ ok: boolean; status: number; csv?: string; reason?: string }> {
@@ -648,8 +649,8 @@ function detectIdentityKind(title: string, type: ParsedQuestion['type']): keyof 
     return 'nameEntryId';
   }
   if (
-    /^(nis|nisn|nomor\s*induk(\s*siswa)?|no\.?\s*(induk|absen|peserta|ujian))\s*[:*]?$/.test(normalized) ||
-    (normalized.length <= 35 && /\b(nis|nisn|nomor\s*induk|no\.?\s*absen)\b/.test(normalized))
+    /^(nis|nisn|nomor\s*(induk(\s*siswa)?|ujian|peserta)|no\.?\s*(induk|absen|peserta|ujian))\s*[:*]?$/.test(normalized) ||
+    (normalized.length <= 35 && /\b(nis|nisn|nomor\s*(induk|ujian|peserta)|no\.?\s*(absen|ujian|peserta))\b/.test(normalized))
   ) {
     return 'nisEntryId';
   }
@@ -1008,8 +1009,8 @@ async function startServer() {
           nisColumnDetected: nisColIndices.length > 0,
           message:
             nisColIndices.length > 0
-              ? `Google Sheets terhubung (${dataRows.length} data jawaban tercatat, kolom NIS terdeteksi). Proteksi 1x ujian aktif lintas perangkat!`
-              : `Google Sheets terhubung (${dataRows.length} data jawaban tercatat). Sistem akan memindai NIS di seluruh kolom jawaban.`,
+              ? `Google Sheets terhubung (${dataRows.length} data jawaban tercatat, kolom Nomor Ujian terdeteksi). Proteksi 1x ujian aktif lintas perangkat!`
+              : `Google Sheets terhubung (${dataRows.length} data jawaban tercatat). Sistem akan memindai Nomor Ujian di seluruh kolom jawaban.`,
         });
         return;
       }
@@ -1041,8 +1042,8 @@ async function startServer() {
         alreadySubmitted,
         rowCount: dataRows.length,
         message: alreadySubmitted
-          ? `NIS ${rawNis} sudah tercatat di Google Sheets / Google Form. Siswa hanya dapat mengikuti ujian 1 (satu) kali.`
-          : 'NIS belum tercatat di Google Sheets.',
+          ? `Nomor Ujian ${rawNis} sudah tercatat di Google Sheets / Google Form. Siswa hanya dapat mengikuti ujian 1 (satu) kali.`
+          : 'Nomor Ujian belum tercatat di Google Sheets.',
       });
     } catch {
       res.status(502).json({
@@ -1145,6 +1146,152 @@ async function startServer() {
     } catch {
       res.status(502).json({ error: 'Gagal memproses permintaan gambar.' });
     }
+  });
+
+  // In-memory store for real-time tab-violation approval requests (bounded FIFO)
+  interface StoredViolationRequest {
+    id: string;
+    examId: string;
+    examTitle: string;
+    studentName: string;
+    studentId: string;
+    studentClass: string;
+    violations: number;
+    maxViolations: number;
+    answeredCount: number;
+    totalQuestions: number;
+    status: 'pending' | 'approved' | 'rejected';
+    createdAt: string;
+    decidedAt?: string;
+    teacherNote?: string;
+  }
+
+  const MAX_VIOLATION_REQUESTS = 500;
+  const violationRequests = new Map<string, StoredViolationRequest>();
+
+  function sanitizeShortText(val: unknown, maxLen: number): string {
+    return typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+  }
+
+  function sanitizeBoundedInt(val: unknown, min: number, max: number, fallback: number): number {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  }
+
+  // API: Student creates a violation unlock approval request when reaching tab-switch limit
+  app.post('/api/violation-requests', (req: Request, res: Response) => {
+    const examId = sanitizeShortText(req.body?.examId, 100);
+    const examTitle = sanitizeShortText(req.body?.examTitle, 200);
+    const studentName = sanitizeShortText(req.body?.studentName, 120);
+    const studentId = sanitizeShortText(req.body?.studentId, 60);
+    const studentClass = sanitizeShortText(req.body?.studentClass, 60);
+
+    if (!examId || !studentName || !studentId) {
+      res.status(400).json({ error: 'Data permintaan persetujuan tidak lengkap.' });
+      return;
+    }
+
+    const violations = sanitizeBoundedInt(req.body?.violations, 1, 20, 3);
+    const maxViolations = sanitizeBoundedInt(req.body?.maxViolations, 1, 5, 3);
+    const answeredCount = sanitizeBoundedInt(req.body?.answeredCount, 0, 500, 0);
+    const totalQuestions = sanitizeBoundedInt(req.body?.totalQuestions, 0, 500, 0);
+
+    // Reuse an existing pending request for the same student & exam if one is already open
+    for (const existing of violationRequests.values()) {
+      if (
+        existing.status === 'pending' &&
+        existing.examId === examId &&
+        existing.studentId.toLowerCase() === studentId.toLowerCase()
+      ) {
+        existing.violations = violations;
+        existing.answeredCount = answeredCount;
+        existing.totalQuestions = totalQuestions;
+        res.json({ request: existing });
+        return;
+      }
+    }
+
+    if (violationRequests.size >= MAX_VIOLATION_REQUESTS) {
+      const oldestKey = violationRequests.keys().next().value;
+      if (oldestKey) violationRequests.delete(oldestKey);
+    }
+
+    const id = crypto.randomUUID();
+    const record: StoredViolationRequest = {
+      id,
+      examId,
+      examTitle: examTitle || examId,
+      studentName,
+      studentId,
+      studentClass: studentClass || '-',
+      violations,
+      maxViolations,
+      answeredCount,
+      totalQuestions,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+
+    violationRequests.set(id, record);
+    res.status(201).json({ request: record });
+  });
+
+  // API: Teacher Dashboard lists violation approval requests
+  app.get('/api/violation-requests', (req: Request, res: Response) => {
+    const examIdFilter = sanitizeShortText(req.query?.examId, 100);
+    const list = Array.from(violationRequests.values())
+      .filter(r => !examIdFilter || r.examId === examIdFilter)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    res.json({ requests: list });
+  });
+
+  // API: Student polls ONLY the decision status of their own opaque request ID
+  app.get('/api/violation-requests/:id/status', (req: Request, res: Response) => {
+    const id = sanitizeShortText(req.params.id, 100);
+    const record = violationRequests.get(id);
+    if (!record) {
+      res.status(404).json({ error: 'Permintaan tidak ditemukan.' });
+      return;
+    }
+    res.json({
+      status: record.status,
+      decidedAt: record.decidedAt,
+      teacherNote: record.teacherNote,
+    });
+  });
+
+  // API: Teacher approves or rejects a student's violation request
+  app.post('/api/violation-requests/:id/decision', (req: Request, res: Response) => {
+    const id = sanitizeShortText(req.params.id, 100);
+    const decision = req.body?.decision;
+    const teacherNote = sanitizeShortText(req.body?.teacherNote, 200);
+
+    if (decision !== 'approved' && decision !== 'rejected') {
+      res.status(400).json({ error: 'Keputusan harus berupa approved atau rejected.' });
+      return;
+    }
+
+    const record = violationRequests.get(id);
+    if (!record) {
+      res.status(404).json({ error: 'Permintaan persetujuan tidak ditemukan.' });
+      return;
+    }
+
+    record.status = decision;
+    record.decidedAt = new Date().toISOString();
+    if (teacherNote) {
+      record.teacherNote = teacherNote;
+    }
+
+    res.json({ request: record });
+  });
+
+  // API: Teacher deletes a resolved/old violation request
+  app.delete('/api/violation-requests/:id', (req: Request, res: Response) => {
+    const id = sanitizeShortText(req.params.id, 100);
+    violationRequests.delete(id);
+    res.json({ deleted: true });
   });
 
   if (process.env.NODE_ENV === 'production') {
