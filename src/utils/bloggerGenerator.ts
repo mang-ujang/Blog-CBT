@@ -1230,6 +1230,72 @@ ${sharedHeadStyles}
     line-height: 1.5;
   }
 
+  .cbt-confirm-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 1000001;
+    background: rgba(2, 6, 23, 0.82);
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+
+  .cbt-confirm-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 16px;
+    max-width: 440px;
+    width: 100%;
+    padding: 22px 20px;
+    color: #f8fafc;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+
+  .cbt-confirm-stats {
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin: 14px 0;
+    font-size: 0.88rem;
+  }
+
+  .cbt-confirm-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 4px 0;
+  }
+
+  .cbt-confirm-alert {
+    display: none;
+    border-radius: 10px;
+    padding: 11px 13px;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    margin-bottom: 14px;
+  }
+
+  .cbt-confirm-alert-warn {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    color: #fde68a;
+  }
+
+  .cbt-confirm-alert-err {
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fecaca;
+  }
+
+  .cbt-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 14px;
+  }
+
   .cbt-score-card {
     background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(37, 99, 235, 0.16));
     border: 1px solid rgba(52, 211, 153, 0.45);
@@ -1389,7 +1455,7 @@ ${sharedHeadStyles}
         <div class="cbt-nav-actions">
           <button type="button" class="cbt-btn cbt-btn-prev" id="btn-prev" onclick="goPrevQuestion()">← Sebelumnya</button>
           <button type="button" class="cbt-btn cbt-btn-next" id="btn-next" onclick="goNextQuestion()">Berikutnya →</button>
-          <button type="button" class="cbt-btn cbt-btn-submit" id="btn-submit" style="display:none;" onclick="submitCbtExam(false)">Selesai &amp; Kirim Jawaban (1x)</button>
+          <button type="button" class="cbt-btn cbt-btn-submit" id="btn-submit" style="display:none;" onclick="openSubmitConfirmModal()">Selesai &amp; Kirim Jawaban (1x)</button>
         </div>
       </div>
     </div>
@@ -1432,6 +1498,7 @@ ${sharedHeadStyles}
     </div>
   </div>
   <iframe name="cbt-gform-sink" id="cbt-gform-sink" style="display:none; width:0; height:0; border:0;" aria-hidden="true"></iframe>
+  <iframe name="cbt-gsheet-sink" id="cbt-gsheet-sink" style="display:none; width:0; height:0; border:0;" aria-hidden="true"></iframe>
 </div>
 
 <!-- Overlay Pemulihan Layar Penuh (agar tombol Sebelumnya & Berikutnya tidak tertutup Back & Home HP) -->
@@ -1472,9 +1539,37 @@ ${sharedHeadStyles}
   </div>
 </div>
 
+<!-- Overlay Konfirmasi Kirim Jawaban (seperti Simulator CBT) -->
+<div class="cbt-confirm-overlay" id="cbt-confirm-overlay">
+  <div class="cbt-confirm-card">
+    <h3 style="margin:0 0 4px 0; font-size:1.1rem; color:#ffffff;">Konfirmasi Kirim Jawaban</h3>
+    <p style="margin:0; font-size:0.82rem; color:#94a3b8;">Jawaban hanya dapat dikirimkan 1 (satu) kali.</p>
+    <div class="cbt-confirm-stats">
+      <div class="cbt-confirm-row">
+        <span style="color:#94a3b8;">Total Soal</span>
+        <strong id="cbt-cf-total">0 butir</strong>
+      </div>
+      <div class="cbt-confirm-row">
+        <span style="color:#94a3b8;">Sudah Dijawab</span>
+        <strong id="cbt-cf-answered" style="color:#34d399;">0 butir</strong>
+      </div>
+      <div class="cbt-confirm-row" id="cbt-cf-unanswered-row" style="display:none;">
+        <span style="color:#94a3b8;">Belum Dijawab</span>
+        <strong id="cbt-cf-unanswered" style="color:#fbbf24;">0 butir</strong>
+      </div>
+    </div>
+    <div id="cbt-cf-alert" class="cbt-confirm-alert"></div>
+    <div class="cbt-confirm-actions">
+      <button type="button" class="cbt-btn cbt-btn-prev" id="cbt-cf-back" onclick="closeSubmitConfirmModal()">Kembali Cek Soal</button>
+      <button type="button" class="cbt-btn cbt-btn-submit" id="cbt-cf-send" onclick="confirmAndSubmitCbt()">Ya, Kirim Sekarang</button>
+    </div>
+  </div>
+</div>
+
 <script>
   const CBT_CONFIG = {
     examId: ${serializeForScript(exam.id)},
+    examTitle: ${serializeForScript(exam.title)},
     token: ${serializeForScript(exam.token)},
     subjectLabel: ${serializeForScript(exam.subject)},
     classLabel: ${serializeForScript(exam.className)},
@@ -1482,7 +1577,7 @@ ${sharedHeadStyles}
     durationSeconds: ${exam.durationMinutes} * 60,
     passingScore: ${passingScore},
     formActionUrl: ${serializeForScript(exam.formActionUrl || '')},
-    formFbzx: ${serializeForScript(exam.formFbzx || '')},
+    googleSheetWebhookUrl: ${serializeForScript((exam.googleSheetWebhookUrl || '').trim())},
     collectsEmail: ${Boolean(exam.collectsEmail)},
     googleSheetId: ${serializeForScript(googleSheetId)},
     sectionCount: ${exam.sectionCount || 0},
@@ -2015,18 +2110,16 @@ ${sharedSheetCheckScript}
   }
 
   let lastSubmittedPayload = null;
+  let lastSheetPayload = null;
 
   function buildGoogleFormPayload(forceFillText) {
     const fields = [];
     fields.push(['fvv', '1']);
-    const pages = [];
     const maxPage = Math.max(0, Number(CBT_CONFIG.sectionCount) || 0);
-    for (let p = 0; p <= maxPage; p++) pages.push(String(p));
-    fields.push(['pageHistory', pages.join(',')]);
-    fields.push(['submissionTimestamp', '-1']);
-    if (CBT_CONFIG.formFbzx) {
-      fields.push(['fbzx', String(CBT_CONFIG.formFbzx)]);
-      fields.push(['partialResponse', JSON.stringify([null, null, String(CBT_CONFIG.formFbzx)])]);
+    if (maxPage > 0) {
+      const pages = [];
+      for (let p = 0; p <= maxPage; p++) pages.push(String(p));
+      fields.push(['pageHistory', pages.join(',')]);
     }
     if (CBT_CONFIG.collectsEmail && currentStudent.email) {
       fields.push(['emailAddress', currentStudent.email]);
@@ -2056,10 +2149,6 @@ ${sharedSheetCheckScript}
 
     studentQuestions.forEach(function(q) {
       if (!q.entryId) return;
-      const isChoice = !q.type || q.type === 'multiple_choice' || q.type === 'checkbox' || q.type === 'dropdown';
-      if (isChoice) {
-        fields.push([q.entryId + '_sentinel', '']);
-      }
       const val = studentAnswers[q.id];
       const rawOpts = (Array.isArray(q.submitOptions) && q.submitOptions.length === (q.options || []).length)
         ? q.submitOptions
@@ -2070,10 +2159,13 @@ ${sharedSheetCheckScript}
         }
         return;
       }
-      if (Array.isArray(val)) {
-        val.forEach(function(idx) {
-          if (rawOpts[idx] !== undefined) fields.push([q.entryId, rawOpts[idx]]);
-        });
+      if (q.type === 'checkbox' && Array.isArray(val)) {
+        if (val.length > 0) {
+          fields.push([q.entryId + '_sentinel', '']);
+          val.forEach(function(idx) {
+            if (rawOpts[idx] !== undefined) fields.push([q.entryId, rawOpts[idx]]);
+          });
+        }
       } else if (typeof val === 'number' && rawOpts[val] !== undefined) {
         fields.push([q.entryId, rawOpts[val]]);
       } else if (typeof val === 'string') {
@@ -2081,6 +2173,16 @@ ${sharedSheetCheckScript}
       }
     });
     return fields;
+  }
+
+  function safeNativeFormSubmit(form) {
+    try {
+      HTMLFormElement.prototype.submit.call(form);
+    } catch (err) {
+      if (typeof form.submit === 'function') {
+        form.submit();
+      }
+    }
   }
 
   function postPayloadViaHiddenForm(fields) {
@@ -2100,7 +2202,9 @@ ${sharedSheetCheckScript}
         loadHandled = true;
         if (syncNote) {
           syncNote.style.color = '#34d399';
-          syncNote.textContent = '✓ Jawaban berhasil dikirim ke Google Form & Google Sheets (maksimal 1 kali pengerjaan).';
+          syncNote.textContent = CBT_CONFIG.googleSheetWebhookUrl
+            ? '✓ Jawaban berhasil dikirim ke Google Form & Google Sheets (Apps Script aktif).'
+            : '✓ Jawaban berhasil dikirim ke Google Form & Google Sheets (maksimal 1 kali pengerjaan).';
         }
         if (retryBtn) retryBtn.style.display = 'inline-block';
       };
@@ -2122,27 +2226,156 @@ ${sharedSheetCheckScript}
     }
 
     document.body.appendChild(form);
-    form.submit();
+    safeNativeFormSubmit(form);
     setTimeout(function() {
       if (form.parentNode) form.parentNode.removeChild(form);
       if (!loadHandled && syncNote) {
         syncNote.style.color = '#94a3b8';
-        syncNote.textContent = 'Permintaan pengiriman ke Google Form sudah diproses. Jika belum muncul di Google Sheets, klik "Kirim Ulang ke Google Form".';
+        syncNote.textContent = 'Permintaan pengiriman ke Google Form sudah diproses. Jika belum muncul di Google Sheets, klik "Kirim Ulang Jawaban".';
+        if (retryBtn) retryBtn.style.display = 'inline-block';
+      }
+    }, 4500);
+  }
+
+  function postToGoogleSheetWebhook(payloadObj) {
+    if (!CBT_CONFIG.googleSheetWebhookUrl || !payloadObj) return;
+    const syncNote = document.getElementById('res-sync-note');
+    const retryBtn = document.getElementById('btn-retry-sync');
+    const sink = document.getElementById('cbt-gsheet-sink');
+    let sheetHandled = false;
+
+    if (sink && !CBT_CONFIG.formActionUrl) {
+      sink.onload = function() {
+        if (sheetHandled) return;
+        sheetHandled = true;
+        if (syncNote) {
+          syncNote.style.color = '#34d399';
+          syncNote.textContent = '✓ Hasil & nilai ujian berhasil dikirim langsung ke Google Sheets!';
+        }
+        if (retryBtn) retryBtn.style.display = 'inline-block';
+      };
+    }
+
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = CBT_CONFIG.googleSheetWebhookUrl;
+    form.target = 'cbt-gsheet-sink';
+    form.acceptCharset = 'UTF-8';
+    form.style.display = 'none';
+
+    const inp = document.createElement('input');
+    inp.type = 'hidden';
+    inp.name = 'payload';
+    inp.value = JSON.stringify(payloadObj);
+    form.appendChild(inp);
+
+    document.body.appendChild(form);
+    safeNativeFormSubmit(form);
+    setTimeout(function() {
+      if (form.parentNode) form.parentNode.removeChild(form);
+      if (!CBT_CONFIG.formActionUrl && !sheetHandled && syncNote) {
+        syncNote.style.color = '#34d399';
+        syncNote.textContent = '✓ Permintaan penyimpanan ke Google Sheets (Apps Script) telah dikirim.';
         if (retryBtn) retryBtn.style.display = 'inline-block';
       }
     }, 4500);
   }
 
   function retryGoogleFormSubmit() {
-    if (!lastSubmittedPayload || !CBT_CONFIG.formActionUrl) return;
-    postPayloadViaHiddenForm(lastSubmittedPayload);
+    try {
+      if (lastSubmittedPayload && CBT_CONFIG.formActionUrl) {
+        postPayloadViaHiddenForm(lastSubmittedPayload);
+      }
+    } catch (e) {}
+    try {
+      if (lastSheetPayload && CBT_CONFIG.googleSheetWebhookUrl) {
+        postToGoogleSheetWebhook(lastSheetPayload);
+      }
+    } catch (e) {}
+  }
+
+  let pendingMissingReqIndex = -1;
+
+  function openSubmitConfirmModal() {
+    if (isSubmitted) return;
+    const total = studentQuestions.length;
+    const answered = studentQuestions.filter(isAnswered).length;
+    const unanswered = Math.max(0, total - answered);
+    const missingReqIndices = [];
+    for (let i = 0; i < studentQuestions.length; i++) {
+      if (studentQuestions[i].required && !isAnswered(studentQuestions[i])) {
+        missingReqIndices.push(i);
+      }
+    }
+    const blockedByRequired = Boolean(CBT_CONFIG.formActionUrl) && missingReqIndices.length > 0;
+    pendingMissingReqIndex = blockedByRequired ? missingReqIndices[0] : -1;
+
+    document.getElementById('cbt-cf-total').textContent = total + ' butir';
+    document.getElementById('cbt-cf-answered').textContent = answered + ' butir';
+    const unRow = document.getElementById('cbt-cf-unanswered-row');
+    if (unanswered > 0) {
+      unRow.style.display = 'flex';
+      document.getElementById('cbt-cf-unanswered').textContent = unanswered + ' butir';
+    } else {
+      unRow.style.display = 'none';
+    }
+
+    const alertEl = document.getElementById('cbt-cf-alert');
+    const backBtn = document.getElementById('cbt-cf-back');
+    const sendBtn = document.getElementById('cbt-cf-send');
+
+    if (blockedByRequired) {
+      const nums = missingReqIndices.slice(0, 10).map(function(i) { return '#' + (i + 1); }).join(', ');
+      alertEl.className = 'cbt-confirm-alert cbt-confirm-alert-err';
+      alertEl.textContent =
+        'Masih ada ' + missingReqIndices.length + ' soal wajib (*) yang belum dijawab (' + nums +
+        (missingReqIndices.length > 10 ? ', ...' : '') +
+        '). Google Form akan menolak penyimpanan jika soal wajib kosong. Lengkapi soal wajib terlebih dahulu.';
+      alertEl.style.display = 'block';
+      backBtn.textContent = 'Lompat ke Soal #' + (missingReqIndices[0] + 1);
+      sendBtn.disabled = true;
+      sendBtn.style.opacity = '0.45';
+      sendBtn.style.cursor = 'not-allowed';
+    } else if (unanswered > 0) {
+      alertEl.className = 'cbt-confirm-alert cbt-confirm-alert-warn';
+      alertEl.textContent = 'Masih ada ' + unanswered + ' soal yang belum dijawab. Pastikan Anda sudah yakin sebelum mengumpulkan.';
+      alertEl.style.display = 'block';
+      backBtn.textContent = 'Kembali Cek Soal';
+      sendBtn.disabled = false;
+      sendBtn.style.opacity = '1';
+      sendBtn.style.cursor = 'pointer';
+    } else {
+      alertEl.style.display = 'none';
+      backBtn.textContent = 'Kembali Cek Soal';
+      sendBtn.disabled = false;
+      sendBtn.style.opacity = '1';
+      sendBtn.style.cursor = 'pointer';
+    }
+
+    document.getElementById('cbt-confirm-overlay').style.display = 'flex';
+  }
+
+  function closeSubmitConfirmModal() {
+    document.getElementById('cbt-confirm-overlay').style.display = 'none';
+    if (pendingMissingReqIndex >= 0) {
+      currentIndex = pendingMissingReqIndex;
+      pendingMissingReqIndex = -1;
+      renderQuestion();
+    }
+  }
+
+  function confirmAndSubmitCbt() {
+    document.getElementById('cbt-confirm-overlay').style.display = 'none';
+    submitCbtExam(false);
   }
 
   function submitCbtExam(forceSubmit) {
     if (isSubmitted) return;
     const warnEl = document.getElementById('cbt-submit-warn');
+    const confirmOverlay = document.getElementById('cbt-confirm-overlay');
+    if (confirmOverlay) confirmOverlay.style.display = 'none';
 
-    if (!forceSubmit) {
+    if (!forceSubmit && CBT_CONFIG.formActionUrl) {
       const missingReqNums = [];
       let firstMissingIdx = -1;
       for (let i = 0; i < studentQuestions.length; i++) {
@@ -2172,14 +2405,6 @@ ${sharedSheetCheckScript}
     timerInterval = null;
     clearActiveSession();
     document.getElementById('cbt-vlock-overlay').style.display = 'none';
-
-    /* Kirim real-time ke Google Form (/formResponse) -> Google Sheets via native hidden form + iframe */
-    if (CBT_CONFIG.formActionUrl) {
-      lastSubmittedPayload = buildGoogleFormPayload(Boolean(forceSubmit));
-      postPayloadViaHiddenForm(lastSubmittedPayload);
-    } else {
-      lastSubmittedPayload = null;
-    }
 
     function qHasKey(q) {
       if (q.type === 'checkbox') return Array.isArray(q.correctAnswers) && q.correctAnswers.length > 0;
@@ -2224,6 +2449,9 @@ ${sharedSheetCheckScript}
         earnedPts += pts;
       }
     });
+    const computedScore = graded.length > 0
+      ? (totalPts > 0 ? Math.round((earnedPts / totalPts) * 100) : Math.round((correct / graded.length) * 100))
+      : 0;
 
     const storageKey = 'cbt_done_' + CBT_CONFIG.examId + '_' + normalizeNisVal(currentStudent.id);
     try { localStorage.setItem(storageKey, '1'); } catch (e) {}
@@ -2239,10 +2467,9 @@ ${sharedSheetCheckScript}
     const correctSummaryEl = document.getElementById('res-correct-summary');
 
     if (graded.length > 0) {
-      const score = totalPts > 0 ? Math.round((earnedPts / totalPts) * 100) : Math.round((correct / graded.length) * 100);
-      const passed = score >= CBT_CONFIG.passingScore;
+      const passed = computedScore >= CBT_CONFIG.passingScore;
       scoreTitleEl.textContent = 'NILAI HASIL UJIAN';
-      scoreMainEl.textContent = score + ' / 100';
+      scoreMainEl.textContent = computedScore + ' / 100';
       scoreMainEl.style.color = passed ? '#34d399' : '#fbbf24';
       kkmBadgeEl.textContent = passed
         ? 'TUNTAS (KKM ' + CBT_CONFIG.passingScore + ')'
@@ -2259,18 +2486,68 @@ ${sharedSheetCheckScript}
       correctSummaryEl.textContent = 'Jawaban berhasil direkam. Nilai akhir dihitung otomatis pada Google Form Quiz / Google Sheets guru.';
     }
 
-    if (!CBT_CONFIG.formActionUrl) {
+    if (!CBT_CONFIG.formActionUrl && !CBT_CONFIG.googleSheetWebhookUrl) {
       const syncNote = document.getElementById('res-sync-note');
       if (syncNote) {
         syncNote.style.color = '#fbbf24';
-        syncNote.textContent = 'Ujian ini belum terhubung ke URL /formResponse Google Form (jawaban hanya tersimpan lokal di browser).';
+        syncNote.textContent = 'Ujian ini belum terhubung ke URL Google Form atau Apps Script Google Sheets (jawaban hanya tersimpan lokal di browser).';
       }
     }
 
+    /* Tampilkan layar hasil ujian terlebih dahulu agar tidak pernah macet */
     document.getElementById('cbt-fs-overlay').style.display = 'none';
     document.getElementById('cbt-exam-area').style.display = 'none';
     document.getElementById('cbt-result-screen').style.display = 'block';
     updateFullscreenUi();
+
+    /* Kirim real-time ke Google Form (/formResponse) via native hidden form + iframe */
+    try {
+      if (CBT_CONFIG.formActionUrl) {
+        lastSubmittedPayload = buildGoogleFormPayload(Boolean(forceSubmit));
+        postPayloadViaHiddenForm(lastSubmittedPayload);
+      } else {
+        lastSubmittedPayload = null;
+      }
+    } catch (e) {}
+
+    /* Kirim langsung ke Google Sheets via Web App Apps Script (jika dikonfigurasi) */
+    try {
+      if (CBT_CONFIG.googleSheetWebhookUrl) {
+        const ansSummary = [];
+        studentQuestions.forEach(function(q, idx) {
+          const val = studentAnswers[q.id];
+          const opts = q.options || [];
+          let lbl = '-';
+          if (Array.isArray(val)) {
+            lbl = val.map(function(x) { return opts[x] !== undefined ? opts[x] : String(x); }).join(', ') || '-';
+          } else if (typeof val === 'number' && opts[val] !== undefined) {
+            lbl = opts[val];
+          } else if (typeof val === 'string' && val.trim() !== '') {
+            lbl = val.trim();
+          }
+          ansSummary.push((idx + 1) + '. ' + lbl);
+        });
+        lastSheetPayload = {
+          examId: CBT_CONFIG.examId,
+          examTitle: CBT_CONFIG.examTitle,
+          studentName: currentStudent.name,
+          studentId: currentStudent.id,
+          studentClass: currentStudent.className,
+          studentEmail: currentStudent.email || '',
+          hasAnswerKeys: graded.length > 0,
+          score: computedScore,
+          correctCount: correct,
+          gradedCount: graded.length,
+          answeredCount: answeredCount,
+          totalQuestions: studentQuestions.length,
+          tabSwitches: violationCount,
+          answersSummary: ansSummary.join(' | ')
+        };
+        postToGoogleSheetWebhook(lastSheetPayload);
+      } else {
+        lastSheetPayload = null;
+      }
+    } catch (e) {}
   }
 
   function closeExamToLogin() {
@@ -2281,6 +2558,8 @@ ${sharedSheetCheckScript}
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(function(){});
     }
+    const cfOverlay = document.getElementById('cbt-confirm-overlay');
+    if (cfOverlay) cfOverlay.style.display = 'none';
     document.getElementById('cbt-vlock-overlay').style.display = 'none';
     document.getElementById('cbt-fs-overlay').style.display = 'none';
     document.getElementById('violation-alert').style.display = 'none';

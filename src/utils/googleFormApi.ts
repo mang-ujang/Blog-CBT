@@ -646,11 +646,192 @@ export async function checkStudentSubmissionInGoogleSheet(
   };
 }
 
+export const GOOGLE_APPS_SCRIPT_TEMPLATE = `// ==========================================================
+// CBT GOOGLE SHEETS RECEIVER (Tempel di Ekstensi -> Apps Script)
+// 1. Buka Google Sheets Anda -> menu Ekstensi -> Apps Script
+// 2. Hapus kode lama, tempel seluruh kode ini, lalu klik Simpan
+// 3. Klik Terapkan (Deploy) -> Deployment baru -> Jenis: Aplikasi Web
+// 4. Jalankan sebagai: Saya (Me) | Yang memiliki akses: Siapa saja (Anyone)
+// 5. Salin URL Aplikasi Web (.../exec) lalu tempel ke Dashboard Guru CBT
+// ==========================================================
+
+function doGet(e) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  return ContentService
+    .createTextOutput(JSON.stringify({ ok: true, sheetName: sheet.getName() }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var raw = (e && e.parameter && e.parameter.payload)
+      ? e.parameter.payload
+      : (e && e.postData && e.postData.contents ? e.postData.contents : '{}');
+    var data = JSON.parse(raw);
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+
+    if (sheet.getLastRow() === 0) {
+      sheet.appendRow([
+        'Timestamp',
+        'Nama Lengkap',
+        'Nomor Ujian',
+        'Kelas',
+        'Email',
+        'Judul Ujian',
+        'Score',
+        'Benar',
+        'Total Soal',
+        'Terjawab',
+        'Pelanggaran Tab',
+        'Detail Jawaban'
+      ]);
+    }
+
+    var scoreText = (data.hasAnswerKeys && typeof data.score === 'number')
+      ? data.score + ' / 100'
+      : '-';
+
+    sheet.appendRow([
+      new Date(),
+      data.studentName || '',
+      data.studentId || '',
+      data.studentClass || '',
+      data.studentEmail || '',
+      data.examTitle || '',
+      scoreText,
+      data.hasAnswerKeys ? (data.correctCount + ' / ' + data.gradedCount) : '-',
+      data.totalQuestions || 0,
+      data.answeredCount || 0,
+      data.tabSwitches || 0,
+      typeof data.answersSummary === 'string' ? data.answersSummary : JSON.stringify(data.answers || {})
+    ]);
+
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: true }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: false, error: String(err) }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
+  }
+}`;
+
+export async function checkGoogleFormSubmitReadiness(
+  urlOrActionUrl: string
+): Promise<{ ok: boolean; message: string; requiredCount?: number; collectsEmail?: boolean }> {
+  const isAction = /\/formResponse$/.test(urlOrActionUrl.trim());
+  const resp = await fetch('/api/google-form/check-ready', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(isAction ? { actionUrl: urlOrActionUrl } : { url: urlOrActionUrl }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return {
+    ok: Boolean(data.ok),
+    message: typeof data.message === 'string' ? data.message : 'Status kesiapan Google Form tidak diketahui.',
+    requiredCount: typeof data.requiredCount === 'number' ? data.requiredCount : undefined,
+    collectsEmail: Boolean(data.collectsEmail),
+  };
+}
+
+export async function testGoogleSheetWebhook(
+  webhookUrl: string
+): Promise<{ ok: boolean; message: string }> {
+  const resp = await fetch('/api/google-sheet/test-webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ webhookUrl }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  return {
+    ok: Boolean(data.ok),
+    message: typeof data.message === 'string' ? data.message : 'Status Apps Script tidak diketahui.',
+  };
+}
+
+export async function submitAnswersToGoogleSheetWebhook(
+  exam: Exam,
+  student: { name: string; nis: string; className: string; email?: string },
+  evalSummary: {
+    hasAnswerKeys: boolean;
+    score: number;
+    correctCount: number;
+    gradedCount: number;
+    answeredCount: number;
+    totalQuestions: number;
+  },
+  questions: Question[],
+  answers: Record<string, AnswerValue>,
+  tabSwitches: number
+): Promise<{ submitted: boolean; message: string }> {
+  const webhookUrl = (exam.googleSheetWebhookUrl || '').trim();
+  if (!webhookUrl) {
+    return { submitted: false, message: '' };
+  }
+
+  const summaryParts: string[] = [];
+  questions.forEach((q, idx) => {
+    const val = answers[q.id];
+    const opts = q.options || [];
+    let label = '-';
+    if (Array.isArray(val)) {
+      label = val.map(i => opts[i] ?? String(i)).join(', ') || '-';
+    } else if (typeof val === 'number' && opts[val] !== undefined) {
+      label = opts[val];
+    } else if (typeof val === 'string' && val.trim() !== '') {
+      label = val.trim();
+    }
+    summaryParts.push(`${idx + 1}. ${label}`);
+  });
+
+  const resp = await fetch('/api/google-sheet/submit-webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      webhookUrl,
+      payload: {
+        examId: exam.id,
+        examTitle: exam.title,
+        studentName: student.name,
+        studentId: student.nis,
+        studentClass: student.className,
+        studentEmail: student.email || '',
+        hasAnswerKeys: evalSummary.hasAnswerKeys,
+        score: evalSummary.score,
+        correctCount: evalSummary.correctCount,
+        gradedCount: evalSummary.gradedCount,
+        answeredCount: evalSummary.answeredCount,
+        totalQuestions: evalSummary.totalQuestions,
+        tabSwitches,
+        answersSummary: summaryParts.join(' | '),
+      },
+    }),
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.submitted) {
+    return {
+      submitted: false,
+      message: data.error || 'Gagal mengirim hasil langsung ke Google Sheets via Apps Script.',
+    };
+  }
+
+  return {
+    submitted: true,
+    message: 'Hasil & nilai ujian berhasil tersimpan langsung ke Google Sheets (via Apps Script)!',
+  };
+}
+
 export async function submitAnswersToGoogleForm(
   exam: Exam,
   student: { name: string; nis: string; className: string; email?: string },
   questions: Question[],
-  answers: Record<string, AnswerValue>
+  answers: Record<string, AnswerValue>,
+  forceFillText = false
 ): Promise<{ submitted: boolean; message: string }> {
   if (!exam.formActionUrl) {
     return { submitted: false, message: 'Ujian ini belum ditautkan ke Google Form asli.' };
@@ -658,15 +839,8 @@ export async function submitAnswersToGoogleForm(
 
   const pageCount = Math.max(0, exam.sectionCount || 0);
   const entries: Record<string, string | string[]> = {
-    fvv: '1',
     pageHistory: Array.from({ length: pageCount + 1 }, (_, i) => String(i)).join(','),
-    submissionTimestamp: '-1',
   };
-
-  if (exam.formFbzx) {
-    entries.fbzx = exam.formFbzx;
-    entries.partialResponse = JSON.stringify([null, null, exam.formFbzx]);
-  }
 
   if (exam.collectsEmail && student.email) {
     entries.emailAddress = student.email.trim();
@@ -691,12 +865,13 @@ export async function submitAnswersToGoogleForm(
 
   for (const q of questions) {
     if (!q.entryId) continue;
-    const isChoiceType = !q.type || q.type === 'multiple_choice' || q.type === 'checkbox' || q.type === 'dropdown';
-    if (isChoiceType) {
-      entries[`${q.entryId}_sentinel`] = '';
-    }
     const val = answers[q.id];
-    if (val === undefined || val === '') continue;
+    if (val === undefined || val === '') {
+      if (forceFillText && q.required && (q.type === 'short_answer' || q.type === 'paragraph')) {
+        entries[q.entryId] = '-';
+      }
+      continue;
+    }
 
     const rawOpts =
       q.submitOptions && q.submitOptions.length === q.options.length ? q.submitOptions : q.options;
@@ -706,6 +881,7 @@ export async function submitAnswersToGoogleForm(
         .map(idx => rawOpts[idx])
         .filter((s): s is string => typeof s === 'string');
       if (selectedLabels.length > 0) {
+        entries[`${q.entryId}_sentinel`] = '';
         entries[q.entryId] = selectedLabels;
       }
     } else if (typeof val === 'number' && rawOpts[val] !== undefined) {
@@ -734,6 +910,6 @@ export async function submitAnswersToGoogleForm(
 
   return {
     submitted: true,
-    message: 'Jawaban berhasil dikirim real-time ke Google Form & Google Sheets!',
+    message: 'Jawaban berhasil dikirim & terkonfirmasi masuk ke Google Form & Google Sheets!',
   };
 }

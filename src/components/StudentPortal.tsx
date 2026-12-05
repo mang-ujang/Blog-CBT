@@ -8,6 +8,7 @@ import {
   getDisplayImageUrl,
   isPlaceholderGoogleFormUrl,
   submitAnswersToGoogleForm,
+  submitAnswersToGoogleSheetWebhook,
 } from '../utils/googleFormApi';
 import {
   createViolationApprovalRequest,
@@ -24,6 +25,7 @@ interface SavedExamSession {
   studentName: string;
   studentId: string;
   studentClass: string;
+  studentEmail?: string;
   startedAt: number;
   currentIndex: number;
   answers: Record<string, AnswerValue>;
@@ -116,6 +118,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   const [studentName, setStudentName] = useState<string>('');
   const [studentId, setStudentId] = useState<string>('');
   const [studentClass, setStudentClass] = useState<string>('');
+  const [studentEmail, setStudentEmail] = useState<string>('');
   const [enteredToken, setEnteredToken] = useState<string>('');
   const [isExamStarted, setIsExamStarted] = useState<boolean>(false);
   const [isFinished, setIsFinished] = useState<boolean>(false);
@@ -130,6 +133,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
   const [loadingMessage, setLoadingMessage] = useState<string>('');
   const [isLoadingForm, setIsLoadingForm] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [isRetryingSubmit, setIsRetryingSubmit] = useState<boolean>(false);
   const [showSubmitModal, setShowSubmitModal] = useState<boolean>(false);
   const [autoSubmitReason, setAutoSubmitReason] = useState<string | null>(null);
 
@@ -168,6 +172,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     studentName,
     studentId,
     studentClass,
+    studentEmail,
     currentExam,
     isViolationLocked,
   });
@@ -179,6 +184,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     studentName,
     studentId,
     studentClass,
+    studentEmail,
     currentExam,
     isViolationLocked,
   };
@@ -218,6 +224,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       studentName,
       studentId,
       studentClass,
+      studentEmail,
       startedAt: examStartedAt,
       currentIndex: currentQuestionIndex,
       answers,
@@ -234,6 +241,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     studentName,
     studentId,
     studentClass,
+    studentEmail,
     currentQuestionIndex,
     answers,
     tabSwitches,
@@ -680,9 +688,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
 
     // Auto-fetch real Google Form questions if a real Google Form URL is configured and not yet synced
     const hasRealGoogleFormUrl = !isPlaceholderGoogleFormUrl(currentExam.googleFormUrl);
+    const hasAnyMappedEntry = currentExam.questions.some(q => Boolean(q.entryId));
     const needsSync =
       hasRealGoogleFormUrl &&
-      (currentExam.syncedFormUrl !== currentExam.googleFormUrl || !currentExam.formActionUrl);
+      (currentExam.syncedFormUrl !== currentExam.googleFormUrl || !currentExam.formActionUrl || !hasAnyMappedEntry);
 
     if (needsSync) {
       setIsLoadingForm(true);
@@ -756,10 +765,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
 
   const handleAutoSubmit = (reason?: string) => {
     if (reason) setAutoSubmitReason(reason);
-    void calculateScoreAndSubmit();
+    void calculateScoreAndSubmit(true);
   };
 
-  const calculateScoreAndSubmit = async () => {
+  const calculateScoreAndSubmit = async (forceAutoSubmit = false) => {
     if (submissionLockRef.current) return;
     submissionLockRef.current = true;
 
@@ -771,6 +780,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       studentName: latestName,
       studentId: latestId,
       studentClass: latestClass,
+      studentEmail: latestEmail,
       currentExam: latestExam,
     } = latestStateRef.current;
 
@@ -792,21 +802,72 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
 
     let googleFormSubmitted: boolean | undefined;
     let googleFormSubmitMessage: string | undefined;
+    let googleSheetSubmitted: boolean | undefined;
+    let googleSheetSubmitMessage: string | undefined;
+
+    const studentPayload = {
+      name: latestName,
+      nis: latestId,
+      className: latestClass,
+      email: latestEmail,
+    };
+
+    const tasks: Promise<void>[] = [];
 
     if (latestExam.formActionUrl) {
-      try {
-        const res = await submitAnswersToGoogleForm(
+      tasks.push(
+        submitAnswersToGoogleForm(
           latestExam,
-          { name: latestName, nis: latestId, className: latestClass },
+          studentPayload,
           latestQuestions,
-          latestAnswers
-        );
-        googleFormSubmitted = res.submitted;
-        googleFormSubmitMessage = res.message;
-      } catch {
-        googleFormSubmitted = false;
-        googleFormSubmitMessage = 'Gagal terhubung ke server pengiriman Google Form.';
-      }
+          latestAnswers,
+          forceAutoSubmit
+        )
+          .then(res => {
+            googleFormSubmitted = res.submitted;
+            googleFormSubmitMessage = res.message;
+          })
+          .catch(() => {
+            googleFormSubmitted = false;
+            googleFormSubmitMessage = 'Gagal terhubung ke server pengiriman Google Form.';
+          })
+      );
+    }
+
+    if (latestExam.googleSheetWebhookUrl?.trim()) {
+      tasks.push(
+        submitAnswersToGoogleSheetWebhook(
+          latestExam,
+          studentPayload,
+          {
+            hasAnswerKeys,
+            score,
+            correctCount,
+            gradedCount,
+            answeredCount,
+            totalQuestions,
+          },
+          latestQuestions,
+          latestAnswers,
+          latestSwitches
+        )
+          .then(res => {
+            googleSheetSubmitted = res.submitted;
+            googleSheetSubmitMessage = res.message;
+          })
+          .catch(() => {
+            googleSheetSubmitted = false;
+            googleSheetSubmitMessage = 'Gagal terhubung ke Web App Apps Script Google Sheets.';
+          })
+      );
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    } else {
+      googleFormSubmitted = false;
+      googleFormSubmitMessage =
+        'Ujian ini belum ditautkan ke Google Form asli maupun Web App Apps Script Google Sheets (hasil hanya tersimpan lokal di browser). Tarik soal dari Google Form atau isi URL Apps Script di Dashboard Guru.';
     }
 
     const sub: StudentSubmission = {
@@ -829,6 +890,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
       answers: latestAnswers,
       googleFormSubmitted,
       googleFormSubmitMessage,
+      googleSheetSubmitted,
+      googleSheetSubmitMessage,
     };
 
     clearActiveSession(latestExam.id);
@@ -839,6 +902,79 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
     setShowSubmitModal(false);
     setSubmissionResult(sub);
     setIsFinished(true);
+  };
+
+  const handleRetryExternalSubmit = async () => {
+    if (!currentExam || !submissionResult || isRetryingSubmit) return;
+    setIsRetryingSubmit(true);
+    try {
+      const studentPayload = {
+        name: submissionResult.studentName,
+        nis: submissionResult.studentId,
+        className: submissionResult.studentClass,
+        email: studentEmail,
+      };
+      let nextFormOk = submissionResult.googleFormSubmitted;
+      let nextFormMsg = submissionResult.googleFormSubmitMessage;
+      let nextSheetOk = submissionResult.googleSheetSubmitted;
+      let nextSheetMsg = submissionResult.googleSheetSubmitMessage;
+
+      if (currentExam.formActionUrl && !nextFormOk) {
+        try {
+          const res = await submitAnswersToGoogleForm(
+            currentExam,
+            studentPayload,
+            shuffledQuestions,
+            submissionResult.answers,
+            true
+          );
+          nextFormOk = res.submitted;
+          nextFormMsg = res.message;
+        } catch {
+          nextFormOk = false;
+          nextFormMsg = 'Gagal terhubung ke server pengiriman Google Form.';
+        }
+      }
+
+      if (currentExam.googleSheetWebhookUrl?.trim() && !nextSheetOk) {
+        try {
+          const res = await submitAnswersToGoogleSheetWebhook(
+            currentExam,
+            studentPayload,
+            {
+              hasAnswerKeys: submissionResult.hasAnswerKeys,
+              score: submissionResult.score,
+              correctCount: submissionResult.correctCount,
+              gradedCount: submissionResult.gradedCount,
+              answeredCount: submissionResult.answeredCount,
+              totalQuestions: submissionResult.totalQuestions,
+            },
+            shuffledQuestions,
+            submissionResult.answers,
+            submissionResult.tabSwitches
+          );
+          nextSheetOk = res.submitted;
+          nextSheetMsg = res.message;
+        } catch {
+          nextSheetOk = false;
+          nextSheetMsg = 'Gagal terhubung ke Web App Apps Script Google Sheets.';
+        }
+      }
+
+      setSubmissionResult(prev =>
+        prev
+          ? {
+              ...prev,
+              googleFormSubmitted: nextFormOk,
+              googleFormSubmitMessage: nextFormMsg,
+              googleSheetSubmitted: nextSheetOk,
+              googleSheetSubmitMessage: nextSheetMsg,
+            }
+          : prev
+      );
+    } finally {
+      setIsRetryingSubmit(false);
+    }
   };
 
   const formatTime = (secs: number) => {
@@ -864,20 +1000,31 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
           <div>
             <h2 className="text-2xl font-bold text-white mb-1">Ujian Selesai &amp; Berhasil Disubmit!</h2>
             <p className="text-slate-400 text-sm">Jawaban Anda hanya dapat dikirimkan 1 (satu) kali dan telah terekam di sistem.</p>
-            {submissionResult.googleFormSubmitMessage && (
-              <div className={`mt-3 text-xs px-4 py-2.5 rounded-xl inline-block border ${
-                submissionResult.googleFormSubmitted
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                  : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
-              }`}>
-                {submissionResult.googleFormSubmitMessage}
-              </div>
-            )}
-            {autoSubmitReason && (
-              <div className="mt-3 bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs px-4 py-2.5 rounded-xl inline-block">
-                {autoSubmitReason}
-              </div>
-            )}
+            <div className="mt-3 flex flex-col items-center gap-2">
+              {submissionResult.googleFormSubmitMessage && (
+                <div className={`text-xs px-4 py-2.5 rounded-xl border max-w-xl ${
+                  submissionResult.googleFormSubmitted
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-red-500/10 border-red-500/30 text-red-200'
+                }`}>
+                  <b>Google Form:</b> {submissionResult.googleFormSubmitMessage}
+                </div>
+              )}
+              {submissionResult.googleSheetSubmitMessage && (
+                <div className={`text-xs px-4 py-2.5 rounded-xl border max-w-xl ${
+                  submissionResult.googleSheetSubmitted
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                    : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                }`}>
+                  <b>Google Sheets Langsung:</b> {submissionResult.googleSheetSubmitMessage}
+                </div>
+              )}
+              {autoSubmitReason && (
+                <div className="bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs px-4 py-2.5 rounded-xl max-w-xl">
+                  {autoSubmitReason}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Highlighted Score & Correct Count Card */}
@@ -946,7 +1093,28 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
             </div>
           </div>
 
-          <div className="pt-4 flex flex-col sm:flex-row justify-center gap-4">
+          <div className="pt-4 flex flex-col sm:flex-row justify-center gap-3">
+            {((currentExam.formActionUrl && !submissionResult.googleFormSubmitted) ||
+              (currentExam.googleSheetWebhookUrl?.trim() && !submissionResult.googleSheetSubmitted)) && (
+              <button
+                type="button"
+                disabled={isRetryingSubmit}
+                onClick={() => void handleRetryExternalSubmit()}
+                className="flex items-center justify-center space-x-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white font-bold px-6 py-3 rounded-xl text-sm transition-all shadow-lg shadow-amber-600/25"
+              >
+                {isRetryingSubmit ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Mengirim Ulang...</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Kirim Ulang ke Google Form / Sheets</span>
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={handleCloseExamToLogin}
@@ -1192,10 +1360,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
               {/* Single Active Question Card */}
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
                 <div className="flex items-center justify-between pb-4 border-b border-slate-800">
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center flex-wrap gap-2">
                     <span className="bg-blue-600 text-white text-xs sm:text-sm px-3 py-1 rounded-lg font-mono font-bold">
                       Soal #{currentQuestionIndex + 1}
                     </span>
+                    {activeQuestion.required && (
+                      <span className="text-xs text-red-300 font-semibold bg-red-500/15 border border-red-500/30 px-2 py-0.5 rounded-md">
+                        Wajib *
+                      </span>
+                    )}
                     {isQuestionAnswered(activeQuestion, answers) ? (
                       <span className="text-xs text-emerald-400 font-medium bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-0.5 rounded-full">
                         Sudah Dijawab
@@ -1328,70 +1501,96 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
         </main>
 
         {/* Submit Confirmation Modal */}
-        {showSubmitModal && (
-          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-5">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
-                  <CheckCircle2 className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-lg font-bold text-white">Konfirmasi Kirim Jawaban</h3>
-                  <p className="text-xs text-slate-400">Jawaban hanya dapat disubmit 1 (satu) kali.</p>
-                </div>
-              </div>
-
-              <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2 text-sm">
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Total Soal</span>
-                  <span className="font-bold text-white">{totalQuestions} butir</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Sudah Dijawab</span>
-                  <span className="font-bold text-emerald-400">{answeredCount} butir</span>
-                </div>
-                {totalQuestions - answeredCount > 0 && (
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Belum Dijawab</span>
-                    <span className="font-bold text-amber-400">{totalQuestions - answeredCount} butir</span>
+        {showSubmitModal && (() => {
+          const missingRequiredIndices = shuffledQuestions
+            .map((q, idx) => (q.required && !isQuestionAnswered(q, answers) ? idx : -1))
+            .filter(idx => idx !== -1);
+          const blockedByGoogleFormRequired = Boolean(currentExam.formActionUrl) && missingRequiredIndices.length > 0;
+          return (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-5">
+                <div className="flex items-center gap-3">
+                  <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    blockedByGoogleFormRequired ? 'bg-red-500/20 text-red-400' : 'bg-emerald-500/20 text-emerald-400'
+                  }`}>
+                    {blockedByGoogleFormRequired ? <AlertTriangle className="w-5 h-5" /> : <CheckCircle2 className="w-5 h-5" />}
                   </div>
-                )}
-              </div>
+                  <div>
+                    <h3 className="text-lg font-bold text-white">Konfirmasi Kirim Jawaban</h3>
+                    <p className="text-xs text-slate-400">Jawaban hanya dapat disubmit 1 (satu) kali.</p>
+                  </div>
+                </div>
 
-              {totalQuestions - answeredCount > 0 && (
-                <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl p-3">
-                  Masih ada {totalQuestions - answeredCount} soal yang belum dijawab. Pastikan Anda sudah yakin sebelum mengumpulkan.
-                </p>
-              )}
-
-              <div className="flex items-center justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  disabled={isSubmitting}
-                  onClick={() => setShowSubmitModal(false)}
-                  className="px-4 py-2.5 rounded-xl text-sm font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 transition-all"
-                >
-                  Kembali Cek Soal
-                </button>
-                <button
-                  type="button"
-                  disabled={isSubmitting}
-                  onClick={() => void calculateScoreAndSubmit()}
-                  className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white shadow-lg shadow-emerald-600/30 transition-all"
-                >
-                  {isSubmitting ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Mengirim...</span>
-                    </>
-                  ) : (
-                    <span>Ya, Kirim Sekarang</span>
+                <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Total Soal</span>
+                    <span className="font-bold text-white">{totalQuestions} butir</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Sudah Dijawab</span>
+                    <span className="font-bold text-emerald-400">{answeredCount} butir</span>
+                  </div>
+                  {totalQuestions - answeredCount > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Belum Dijawab</span>
+                      <span className="font-bold text-amber-400">{totalQuestions - answeredCount} butir</span>
+                    </div>
                   )}
-                </button>
+                </div>
+
+                {blockedByGoogleFormRequired ? (
+                  <div className="text-xs text-red-200 bg-red-500/10 border border-red-500/30 rounded-xl p-3.5 space-y-2">
+                    <p className="font-semibold text-red-300">
+                      Masih ada {missingRequiredIndices.length} soal wajib (*) yang belum dijawab:
+                    </p>
+                    <p className="font-mono text-red-200">
+                      Nomor {missingRequiredIndices.slice(0, 10).map(i => `#${i + 1}`).join(', ')}
+                      {missingRequiredIndices.length > 10 ? ', ...' : ''}
+                    </p>
+                    <p className="text-red-200/90">
+                      Google Form akan menolak penyimpanan jawaban jika ada soal wajib yang kosong. Silakan lengkapi soal wajib terlebih dahulu.
+                    </p>
+                  </div>
+                ) : totalQuestions - answeredCount > 0 ? (
+                  <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl p-3">
+                    Masih ada {totalQuestions - answeredCount} soal yang belum dijawab. Pastikan Anda sudah yakin sebelum mengumpulkan.
+                  </p>
+                ) : null}
+
+                <div className="flex items-center justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      if (blockedByGoogleFormRequired && missingRequiredIndices.length > 0) {
+                        setCurrentQuestionIndex(missingRequiredIndices[0]);
+                      }
+                      setShowSubmitModal(false);
+                    }}
+                    className="px-4 py-2.5 rounded-xl text-sm font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 transition-all"
+                  >
+                    {blockedByGoogleFormRequired ? `Lompat ke Soal #${missingRequiredIndices[0] + 1}` : 'Kembali Cek Soal'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSubmitting || blockedByGoogleFormRequired}
+                    onClick={() => void calculateScoreAndSubmit(false)}
+                    className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white shadow-lg shadow-emerald-600/30 transition-all"
+                  >
+                    {isSubmitting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Mengirim...</span>
+                      </>
+                    ) : (
+                      <span>Ya, Kirim Sekarang</span>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Fullscreen Recovery Overlay (triggered after returning from another tab/window or exiting fullscreen) */}
         {needsFullscreenResume && currentExam.antiCheat.fullscreen && !showSubmitModal && !isViolationLocked && (
@@ -1687,16 +1886,48 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({ exams, selectedExa
                     <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
                       Kelas
                     </label>
+                    {currentExam.identityFields?.classOptions && currentExam.identityFields.classOptions.length > 0 ? (
+                      <select
+                        required
+                        value={studentClass}
+                        onChange={e => setStudentClass(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500"
+                      >
+                        <option value="">-- Pilih Kelas --</option>
+                        {currentExam.identityFields.classOptions.map((opt, idx) => (
+                          <option key={idx} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        required
+                        value={studentClass}
+                        onChange={e => setStudentClass(e.target.value)}
+                        placeholder="Contoh: XII IPA 1"
+                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {currentExam.collectsEmail && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">
+                      Email Siswa (Diwajibkan Google Form)
+                    </label>
                     <input
-                      type="text"
+                      type="email"
                       required
-                      value={studentClass}
-                      onChange={e => setStudentClass(e.target.value)}
-                      placeholder="Contoh: XII IPA 1"
+                      value={studentEmail}
+                      onChange={e => setStudentEmail(e.target.value)}
+                      placeholder="Contoh: siswa@sekolah.sch.id"
                       className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-blue-500"
                     />
                   </div>
-                </div>
+                )}
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 uppercase mb-2">

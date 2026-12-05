@@ -1077,6 +1077,134 @@ async function startServer() {
     }
   });
 
+  // Helpers for validating & parsing Google Form submission responses
+  const decodeHtmlAttr = (raw: string): string =>
+    raw
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+
+  const extractLiveHiddenFields = (html: string): { fbzx?: string; partialResponse?: string; pageHistory?: string; isClosed: boolean; hasRecaptcha: boolean } => {
+    const fbzxMatch =
+      html.match(/<input[^>]+name="fbzx"[^>]+value="([^"]+)"/i) ||
+      html.match(/<input[^>]+value="([^"]+)"[^>]+name="fbzx"/i);
+    const partialMatch =
+      html.match(/<input[^>]+name="partialResponse"[^>]+value="([^"]+)"/i) ||
+      html.match(/<input[^>]+value="([^"]+)"[^>]+name="partialResponse"/i);
+    const pageHistoryMatch =
+      html.match(/<input[^>]+name="pageHistory"[^>]+value="([^"]+)"/i) ||
+      html.match(/<input[^>]+value="([^"]+)"[^>]+name="pageHistory"/i);
+    const isClosed = /closedform|tidak lagi menerima (tanggapan|jawaban)|no longer accepting responses/i.test(html);
+    const hasRecaptcha = /g-recaptcha|recaptcha\/api\.js/i.test(html);
+    return {
+      fbzx: fbzxMatch ? decodeHtmlAttr(fbzxMatch[1]) : undefined,
+      partialResponse: partialMatch ? decodeHtmlAttr(partialMatch[1]) : undefined,
+      pageHistory: pageHistoryMatch ? decodeHtmlAttr(pageHistoryMatch[1]) : undefined,
+      isClosed,
+      hasRecaptcha,
+    };
+  };
+
+  const isGoogleFormConfirmedHtml = (status: number, html: string): boolean => {
+    if (status !== 200) return false;
+    // Explicit confirmation screen markers used by Google Forms (Indonesian & English)
+    if (
+      /freebirdFormviewerViewResponseConfirmationMessage|vHW8K|Tanggapan Anda telah direkam|Jawaban Anda telah direkam|Your response has been recorded|Kirim tanggapan lain|Submit another response|Lihat skor|View score/i.test(
+        html
+      )
+    ) {
+      return true;
+    }
+    // If Google returned a 200 page that still contains the unsubmitted form with validation errors, it did NOT save
+    const stillHasFormTag = /<form[^>]+action="https:\/\/docs\.google\.com\/forms\/[^"]*\/formResponse"/i.test(html);
+    if (stillHasFormTag) return false;
+    return true;
+  };
+
+  const diagnoseGoogleFormError = (status: number, locationHeader: string, html: string): string => {
+    if (status >= 300 && status < 400 && /accounts\.google\.com|ServiceLogin/i.test(locationHeader)) {
+      return 'Google Form mewajibkan login akun Google (opsi "Batasi ke 1 jawaban" atau "Khusus organisasi" aktif). Matikan opsi tersebut di Setelan Google Form agar jawaban siswa tersimpan.';
+    }
+    if (/closedform|tidak lagi menerima (tanggapan|jawaban)|no longer accepting responses/i.test(html)) {
+      return 'Google Form sedang ditutup (opsi "Menerima jawaban" dalam keadaan mati). Aktifkan kembali di tab Jawaban pada Google Form.';
+    }
+    if (/g-recaptcha|recaptcha/i.test(html)) {
+      return 'Google Form meminta verifikasi CAPTCHA (biasanya karena opsi "Kirim salinan jawaban ke responden" aktif). Matikan opsi tersebut di Setelan Google Form atau gunakan Web App Google Apps Script untuk simpan langsung ke Google Sheets.';
+    }
+    if (/Pertanyaan ini wajib diisi|This is a required question|Wajib diisi/i.test(html)) {
+      return 'Google Form menolak jawaban karena masih ada pertanyaan wajib (bertanda *) yang kosong atau belum terpetakan. Pastikan seluruh soal wajib sudah dijawab dan tarik ulang Google Form di Dashboard Guru.';
+    }
+    if (/emailAddress|alamat email yang valid|valid email/i.test(html)) {
+      return 'Google Form mewajibkan alamat email responden yang valid. Tarik ulang Google Form di Dashboard Guru agar kolom email aktif, atau matikan opsi "Kumpulkan alamat email" di Setelan Google Form.';
+    }
+    if (status === 400) {
+      return 'Google Form menolak kiriman (HTTP 400). Penyebab paling sering: ada soal wajib (*) di Google Form yang masih kosong, opsi jawaban tidak cocok persis dengan Google Form, atau validasi isian tidak terpenuhi. Anda juga dapat mengaktifkan Web App Google Apps Script agar hasil ujian pasti tersimpan langsung ke Google Sheets.';
+    }
+    return `Google Form belum menerima kiriman jawaban (HTTP ${status}). Pastikan formulir terbuka untuk publik (tanpa login Google) dan semua soal wajib terisi.`;
+  };
+
+  // API: Read-only readiness check for Google Form submission (creates ZERO responses)
+  app.post('/api/google-form/check-ready', async (req: Request, res: Response) => {
+    try {
+      const rawUrl =
+        typeof req.body?.actionUrl === 'string' && req.body.actionUrl.trim()
+          ? req.body.actionUrl.trim().replace(/\/formResponse$/, '/viewform')
+          : typeof req.body?.url === 'string'
+          ? req.body.url.trim()
+          : '';
+      if (!rawUrl) {
+        res.status(400).json({ ok: false, message: 'URL Google Form belum diisi.' });
+        return;
+      }
+
+      const validatedUrl = validateAllowedFormUrl(rawUrl);
+      const { html, finalUrl } = await fetchGoogleFormHtml(validatedUrl);
+      const live = extractLiveHiddenFields(html);
+
+      if (live.isClosed) {
+        res.json({
+          ok: false,
+          message: 'Google Form sedang DITUTUP (tidak menerima jawaban). Buka Google Form → tab Jawaban → aktifkan "Menerima jawaban".',
+        });
+        return;
+      }
+
+      const parsed = parseGoogleFormHtml(html, finalUrl);
+      const requiredCount = parsed.questions.filter(q => q.required).length;
+      const issues: string[] = [];
+
+      if (live.hasRecaptcha) {
+        issues.push('Terdeteksi CAPTCHA/verifikasi (matikan "Kirim salinan jawaban" di Setelan Google Form).');
+      }
+      if (parsed.collectsEmail) {
+        issues.push('Formulir meminta Email responden (pastikan tarik ulang soal agar kolom email tampil di login siswa).');
+      }
+      if (parsed.sectionCount > 0) {
+        issues.push(`Formulir memiliki ${parsed.sectionCount + 1} bagian/halaman — disarankan gabungkan jadi 1 bagian agar pengiriman paling stabil.`);
+      }
+
+      res.json({
+        ok: !live.hasRecaptcha,
+        actionUrl: parsed.actionUrl,
+        questionCount: parsed.questions.length,
+        requiredCount,
+        collectsEmail: parsed.collectsEmail,
+        sectionCount: parsed.sectionCount,
+        hasRecaptcha: live.hasRecaptcha,
+        identityFields: parsed.identityFields,
+        message:
+          issues.length === 0
+            ? `Google Form SIAP menerima jawaban publik! (${parsed.questions.length} soal, ${requiredCount} wajib diisi, tanpa pembatasan login).`
+            : `Google Form dapat diakses publik (${parsed.questions.length} soal, ${requiredCount} wajib), dengan catatan: ${issues.join(' ')}`,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal memeriksa kesiapan Google Form.';
+      res.json({ ok: false, message });
+    }
+  });
+
   // API: Submit student answers directly to Google Form (/formResponse) -> Google Sheets
   app.post('/api/google-form/submit', async (req: Request, res: Response) => {
     try {
@@ -1085,70 +1213,305 @@ async function startServer() {
 
       const actionRegex = /^https:\/\/docs\.google\.com\/forms\/d\/(?:e\/)?[a-zA-Z0-9_-]+\/formResponse$/;
       if (!actionRegex.test(actionUrl)) {
-        res.status(400).json({ error: 'URL formResponse Google Form tidak valid.' });
+        res.status(400).json({ submitted: false, error: 'URL formResponse Google Form tidak valid.' });
         return;
       }
 
       if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
-        res.status(400).json({ error: 'Data jawaban tidak valid.' });
+        res.status(400).json({ submitted: false, error: 'Data jawaban tidak valid.' });
         return;
       }
 
-      const params = new URLSearchParams();
-      const allowedKeyRegex = /^(entry\.\d+(_sentinel)?|fvv|pageHistory|fbzx|partialResponse|submissionTimestamp|emailAddress)$/;
+      const rawEntries = entries as Record<string, unknown>;
+      const entryOnlyRegex = /^entry\.\d+$/;
+      const sentinelRegex = /^entry\.\d+_sentinel$/;
+      const viewformUrl = actionUrl.replace(/\/formResponse$/, '/viewform');
 
-      for (const [key, value] of Object.entries(entries as Record<string, unknown>)) {
-        if (!allowedKeyRegex.test(key)) continue;
-        if (Array.isArray(value)) {
-          for (const item of value) {
-            if (typeof item === 'string') {
-              params.append(key, item.slice(0, 5000));
-            }
-          }
-        } else if (typeof value === 'string') {
-          params.append(key, value.slice(0, 5000));
+      // Step 1: Fetch a fresh live session (cookies + fresh fbzx + fresh partialResponse) right before POST
+      let liveCookies = '';
+      let liveMeta: ReturnType<typeof extractLiveHiddenFields> | null = null;
+      try {
+        const fetchedLive = await fetchGoogleFormHtml(validateAllowedFormUrl(viewformUrl));
+        liveCookies = fetchedLive.cookies;
+        liveMeta = extractLiveHiddenFields(fetchedLive.html);
+        if (liveMeta.isClosed) {
+          res.status(502).json({
+            submitted: false,
+            error: 'Google Form sedang ditutup (tidak menerima jawaban). Aktifkan kembali "Menerima jawaban" di Google Form.',
+          });
+          return;
+        }
+      } catch (liveErr) {
+        const liveMsg = liveErr instanceof Error ? liveErr.message : '';
+        if (/login|organisasi|publik/i.test(liveMsg)) {
+          res.status(502).json({
+            submitted: false,
+            error:
+              'Google Form mewajibkan login akun Google (opsi "Batasi ke 1 jawaban" atau "Khusus organisasi" aktif). Matikan opsi tersebut di Setelan Google Form agar jawaban siswa tersimpan.',
+          });
+          return;
         }
       }
 
-      const submitResp = await fetch(actionUrl, {
-        method: 'POST',
-        redirect: 'manual',
-        signal: AbortSignal.timeout(15000),
-        headers: {
+      const appendEntryFields = (params: URLSearchParams, includeSentinels: boolean) => {
+        for (const [key, value] of Object.entries(rawEntries)) {
+          const isEntry = entryOnlyRegex.test(key);
+          const isSentinel = includeSentinels && sentinelRegex.test(key);
+          if (!isEntry && !isSentinel && key !== 'emailAddress') continue;
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              if (typeof item === 'string') {
+                params.append(key, item.slice(0, 5000));
+              }
+            }
+          } else if (typeof value === 'string') {
+            params.append(key, value.slice(0, 5000));
+          }
+        }
+      };
+
+      const pageHistoryVal =
+        typeof rawEntries.pageHistory === 'string' && /^\d+(?:,\d+)*$/.test(rawEntries.pageHistory)
+          ? rawEntries.pageHistory
+          : liveMeta?.pageHistory || '0';
+
+      // Strategy 1: Full browser-matched POST with live session cookies + fresh fbzx + fresh partialResponse
+      const fullParams = new URLSearchParams();
+      appendEntryFields(fullParams, true);
+      fullParams.set('fvv', '1');
+      fullParams.set('pageHistory', pageHistoryVal);
+      fullParams.set('submissionTimestamp', '-1');
+      if (liveMeta?.fbzx) {
+        fullParams.set('fbzx', liveMeta.fbzx);
+        fullParams.set('partialResponse', liveMeta.partialResponse || JSON.stringify([null, null, liveMeta.fbzx]));
+      }
+
+      const postToGoogle = async (bodyParams: URLSearchParams, useCookies: boolean) => {
+        const headers: Record<string, string> = {
           'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          Referer: viewformUrl,
+          Origin: 'https://docs.google.com',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        };
+        if (useCookies && liveCookies) {
+          headers.Cookie = liveCookies;
+        }
+        const resp = await fetch(actionUrl, {
+          method: 'POST',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15000),
+          headers,
+          body: bodyParams.toString(),
+        });
+        const loc = resp.headers.get('location') || '';
+        const text = await resp.text().catch(() => '');
+        return { status: resp.status, loc, text };
+      };
+
+      let attempt = await postToGoogle(fullParams, true);
+      if (isGoogleFormConfirmedHtml(attempt.status, attempt.text)) {
+        res.json({ submitted: true });
+        return;
+      }
+
+      // Strategy 2: Clean minimal fallback POST (only entry.*, emailAddress, fvv, pageHistory, submit=Submit)
+      const isLoginRedirect =
+        attempt.status >= 300 && attempt.status < 400 && /accounts\.google\.com|ServiceLogin/i.test(attempt.loc);
+      if (!isLoginRedirect) {
+        const minimalParams = new URLSearchParams();
+        appendEntryFields(minimalParams, false);
+        minimalParams.set('fvv', '1');
+        if (pageHistoryVal && pageHistoryVal !== '0') {
+          minimalParams.set('pageHistory', pageHistoryVal);
+        }
+        minimalParams.set('submit', 'Submit');
+
+        const fallbackAttempt = await postToGoogle(minimalParams, false);
+        if (isGoogleFormConfirmedHtml(fallbackAttempt.status, fallbackAttempt.text)) {
+          res.json({ submitted: true });
+          return;
+        }
+        attempt = fallbackAttempt;
+      }
+
+      res.status(502).json({
+        submitted: false,
+        error: diagnoseGoogleFormError(attempt.status, attempt.loc, attempt.text),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal mengirim jawaban ke Google Form.';
+      res.status(500).json({ submitted: false, error: message });
+    }
+  });
+
+  // Strict SSRF-safe validator for Google Apps Script Web App URLs
+  const validateAppsScriptWebhookUrl = (rawUrl: string): URL => {
+    const trimmed = rawUrl.trim();
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      parsed.port ||
+      parsed.hostname.toLowerCase() !== 'script.google.com' ||
+      !/^\/macros\/s\/[a-zA-Z0-9_-]{15,180}\/exec$/.test(parsed.pathname)
+    ) {
+      throw new Error(
+        'URL Web App Google Apps Script tidak valid. Harus berformat https://script.google.com/macros/s/.../exec'
+      );
+    }
+    return parsed;
+  };
+
+  const fetchAppsScriptSafely = async (
+    startUrl: URL,
+    method: 'GET' | 'POST',
+    body?: string
+  ): Promise<{ ok: boolean; status: number; text: string; loginRequired?: boolean }> => {
+    let currentUrl = startUrl;
+    let currentMethod: 'GET' | 'POST' = method;
+    let currentBody = body;
+
+    for (let hop = 0; hop <= 5; hop++) {
+      const resp = await fetch(currentUrl.toString(), {
+        method: currentMethod,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          ...(currentMethod === 'POST'
+            ? { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }
+            : {}),
         },
-        body: params.toString(),
+        body: currentMethod === 'POST' ? currentBody : undefined,
       });
 
-      const locationHeader = submitResp.headers.get('location') || '';
-      const isLoginRedirect =
-        submitResp.status >= 300 &&
-        submitResp.status < 400 &&
-        /accounts\.google\.com|ServiceLogin/i.test(locationHeader);
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) return { ok: false, status: resp.status, text: '' };
+        const next = new URL(loc, currentUrl);
+        const host = next.hostname.toLowerCase();
+        if (host === 'accounts.google.com') {
+          return { ok: false, status: 401, text: '', loginRequired: true };
+        }
+        if (
+          next.protocol !== 'https:' ||
+          next.username ||
+          next.password ||
+          next.port ||
+          (host !== 'script.google.com' && host !== 'script.googleusercontent.com')
+        ) {
+          return { ok: false, status: 403, text: 'Redirect tidak diizinkan.' };
+        }
+        currentUrl = next;
+        // Google Apps Script 302 redirects POST -> GET to script.googleusercontent.com/macros/echo
+        currentMethod = 'GET';
+        currentBody = undefined;
+        continue;
+      }
 
-      if (isLoginRedirect) {
-        res.status(502).json({
-          submitted: false,
-          error:
-            'Google Form mewajibkan login akun Google (opsi "Batasi ke 1 jawaban" atau "Khusus organisasi" aktif). Matikan opsi tersebut di Setelan Google Form agar jawaban siswa tersimpan.',
+      const text = await resp.text().catch(() => '');
+      return { ok: resp.ok, status: resp.status, text };
+    }
+
+    return { ok: false, status: 502, text: 'Terlalu banyak pengalihan.' };
+  };
+
+  // API: Test connectivity to Google Apps Script Web App (read-only GET ping)
+  app.post('/api/google-sheet/test-webhook', async (req: Request, res: Response) => {
+    try {
+      const rawUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : '';
+      const validUrl = validateAppsScriptWebhookUrl(rawUrl);
+      validUrl.searchParams.set('ping', '1');
+      const result = await fetchAppsScriptSafely(validUrl, 'GET');
+
+      if (result.loginRequired) {
+        res.json({
+          ok: false,
+          message:
+            'Web App Apps Script masih meminta login Google. Deploy ulang Apps Script dan pastikan "Yang memiliki akses" diatur ke "Siapa saja (Anyone)".',
         });
         return;
       }
 
-      const ok = submitResp.status === 200;
-      if (!ok) {
-        res.status(502).json({
-          submitted: false,
-          error: `Google Form menolak kiriman jawaban (HTTP ${submitResp.status}). Pastikan seluruh soal wajib sudah dijawab, tidak ada batasan login Google, dan opsi jawaban sesuai dengan Google Form.`,
+      if (!result.ok) {
+        res.json({
+          ok: false,
+          message: `Apps Script mengembalikan HTTP ${result.status}. Pastikan kode sudah di-Deploy sebagai Aplikasi Web (akses: Siapa saja).`,
         });
         return;
+      }
+
+      let sheetName = '';
+      try {
+        const parsed = JSON.parse(result.text);
+        if (parsed && typeof parsed.sheetName === 'string') sheetName = parsed.sheetName;
+      } catch {
+        // non-JSON 200 response is still reachable
+      }
+
+      res.json({
+        ok: true,
+        message: sheetName
+          ? `Terhubung ke Google Sheets "${sheetName}" via Apps Script! Pengiriman langsung ke Google Sheets siap digunakan.`
+          : 'Web App Google Apps Script aktif dan dapat diakses publik! Pengiriman langsung ke Google Sheets siap digunakan.',
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal memeriksa URL Web App Apps Script.';
+      res.json({ ok: false, message });
+    }
+  });
+
+  // API: Submit complete exam result directly to Google Sheets via Google Apps Script Web App
+  app.post('/api/google-sheet/submit-webhook', async (req: Request, res: Response) => {
+    try {
+      const rawUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : '';
+      const payload = req.body?.payload;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        res.status(400).json({ submitted: false, error: 'Payload hasil ujian tidak valid.' });
+        return;
+      }
+
+      const validUrl = validateAppsScriptWebhookUrl(rawUrl);
+      const formParams = new URLSearchParams();
+      formParams.set('payload', JSON.stringify(payload).slice(0, 100000));
+
+      const result = await fetchAppsScriptSafely(validUrl, 'POST', formParams.toString());
+      if (result.loginRequired) {
+        res.status(502).json({
+          submitted: false,
+          error:
+            'Web App Apps Script meminta login Google. Ubah akses Deploy menjadi "Siapa saja (Anyone)".',
+        });
+        return;
+      }
+      if (!result.ok) {
+        res.status(502).json({
+          submitted: false,
+          error: `Gagal menyimpan ke Google Sheets via Apps Script (HTTP ${result.status}).`,
+        });
+        return;
+      }
+
+      try {
+        const json = JSON.parse(result.text);
+        if (json && json.ok === false) {
+          res.status(502).json({
+            submitted: false,
+            error: typeof json.error === 'string' ? json.error : 'Apps Script melaporkan kegagalan penyimpanan.',
+          });
+          return;
+        }
+      } catch {
+        // plain text 200 OK is accepted
       }
 
       res.json({ submitted: true });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Gagal mengirim jawaban ke Google Form.';
+      const message = err instanceof Error ? err.message : 'Gagal mengirim hasil ke Google Sheets.';
       res.status(500).json({ submitted: false, error: message });
     }
   });

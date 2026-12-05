@@ -150,24 +150,28 @@ export const BloggerGenerator: React.FC<BloggerGeneratorProps> = ({ exams, selec
         {/* Readiness checklist banners */}
         {currentExam && (
           <div className="space-y-3 mb-6">
-            {currentExam.formActionUrl ? (
+            {currentExam.formActionUrl || currentExam.googleSheetWebhookUrl?.trim() ? (
               <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-xl text-xs text-emerald-300 space-y-1.5">
                 <p className="font-bold text-emerald-400">
-                  ✓ Tersinkronisasi dengan Google Form ({mappedEntryCount}/{currentExam.questions.length} soal memiliki kode kirim Google Form)
+                  {currentExam.formActionUrl && currentExam.googleSheetWebhookUrl?.trim()
+                    ? `✓ Jalur Ganda Aktif: Google Form (${mappedEntryCount}/${currentExam.questions.length} soal) + Simpan Langsung Google Sheets (Apps Script)`
+                    : currentExam.googleSheetWebhookUrl?.trim()
+                    ? '✓ Simpan Langsung ke Google Sheets (Apps Script) Aktif!'
+                    : `✓ Tersinkronisasi dengan Google Form (${mappedEntryCount}/${currentExam.questions.length} soal memiliki kode kirim Google Form)`}
                 </p>
                 <p>
-                  Skrip Blogger di bawah menggunakan metode kirim formulir langsung ke Google Form &amp; Google Sheets.
-                  {currentExam.collectsEmail ? ' Kolom Email siswa aktif otomatis.' : ''}{' '}
-                  Pastikan di <b>Setelan Google Form → Jawaban</b>, opsi <b>&quot;Batasi ke 1 jawaban&quot;</b> &amp; <b>&quot;Khusus organisasi&quot;</b> dalam keadaan <b>MATI</b> agar kiriman dari Blogspot tidak ditolak Google.
+                  {currentExam.formActionUrl
+                    ? `Skrip Blogger mengirim jawaban ke Google Form via formulir POST langsung${currentExam.collectsEmail ? ' (kolom Email siswa aktif)' : ''}. Pastikan di Setelan Google Form → Jawaban, opsi "Batasi ke 1 jawaban" & "Khusus organisasi" dalam keadaan MATI.`
+                    : 'Hasil, nilai, dan jawaban siswa dari Blogspot akan langsung tersimpan otomatis ke baris baru Google Sheets Anda.'}
                 </p>
               </div>
             ) : (
               <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-300 space-y-1">
                 <p className="font-bold text-amber-400">
-                  ℹ️ Soal Google Form Belum Ditarik untuk Ujian Ini
+                  ℹ️ Tujuan Simpan Jawaban Belum Dikonfigurasi untuk Ujian Ini
                 </p>
                 <p>
-                  Buka <b>Dashboard Guru &rarr; Pengaturan &amp; Google Form</b>, tempel tautan Google Form asli Anda lalu klik tombol <b>&quot;Ambil Soal dari Google Form&quot;</b> agar seluruh soal &amp; gambar asli otomatis tersemat di skrip Blogspot.
+                  Buka <b>Dashboard Guru &rarr; Pengaturan &amp; Google Form</b>, lalu impor Google Form asli Anda atau pasang <b>URL Web App Google Apps Script</b> agar jawaban siswa otomatis tersimpan ke Google Form / Google Sheets.
                 </p>
               </div>
             )}

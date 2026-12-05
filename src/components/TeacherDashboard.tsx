@@ -2,13 +2,16 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { User } from 'firebase/auth';
 import { Exam, Question, ViolationApprovalRequest } from '../types';
 import {
+  checkGoogleFormSubmitReadiness,
   checkStudentSubmissionInGoogleSheet,
   extractGoogleFormEditId,
   fetchQuestionsAndKeysFromGoogleFormsApi,
   fetchQuestionsFromGoogleForm,
   getDisplayImageUrl,
+  GOOGLE_APPS_SCRIPT_TEMPLATE,
   inlineQuestionImage,
   normalizeDriveImageUrl,
+  testGoogleSheetWebhook,
 } from '../utils/googleFormApi';
 import {
   clearWorkspaceAccessToken,
@@ -23,7 +26,7 @@ import {
   deleteViolationApprovalRequest,
   fetchViolationApprovalRequests,
 } from '../utils/violationApprovalApi';
-import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X, ShieldCheck, Lock, XCircle, LogOut } from 'lucide-react';
+import { Plus, Trash2, Code, Play, CheckCircle2, Clock, Key, ExternalLink, Sparkles, DownloadCloud, Loader2, AlertTriangle, RefreshCw, ImagePlus, X, ShieldCheck, Lock, XCircle, LogOut, Copy, Check } from 'lucide-react';
 
 interface TeacherDashboardProps {
   exams: Exam[];
@@ -50,6 +53,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [inliningIndex, setInliningIndex] = useState<number | null>(null);
   const [isTestingSheet, setIsTestingSheet] = useState<boolean>(false);
   const [sheetCheckBanner, setSheetCheckBanner] = useState<{ ok: boolean; message: string } | null>(null);
+  const [isCheckingFormReady, setIsCheckingFormReady] = useState<boolean>(false);
+  const [formReadyBanner, setFormReadyBanner] = useState<{ ok: boolean; message: string } | null>(null);
+  const [isTestingWebhook, setIsTestingWebhook] = useState<boolean>(false);
+  const [webhookCheckBanner, setWebhookCheckBanner] = useState<{ ok: boolean; message: string } | null>(null);
+  const [showAppsScriptCode, setShowAppsScriptCode] = useState<boolean>(false);
+  const [copiedAppsScript, setCopiedAppsScript] = useState<boolean>(false);
   const [saveBanner, setSaveBanner] = useState<string | null>(null);
   const [violationRequests, setViolationRequests] = useState<ViolationApprovalRequest[]>([]);
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
@@ -375,6 +384,53 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     } finally {
       setIsTestingSheet(false);
     }
+  };
+
+  const handleCheckFormReady = async () => {
+    if (!currentExam) return;
+    const targetUrl = (currentExam.formActionUrl || currentExam.googleFormUrl || '').trim();
+    if (!targetUrl) {
+      setFormReadyBanner({ ok: false, message: 'Isi atau impor URL Google Form terlebih dahulu.' });
+      return;
+    }
+    setIsCheckingFormReady(true);
+    setFormReadyBanner(null);
+    try {
+      const result = await checkGoogleFormSubmitReadiness(targetUrl);
+      setFormReadyBanner({ ok: result.ok, message: result.message });
+    } catch {
+      setFormReadyBanner({ ok: false, message: 'Gagal memeriksa kesiapan kirim Google Form.' });
+    } finally {
+      setIsCheckingFormReady(false);
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    if (!currentExam) return;
+    const webhookUrl = (currentExam.googleSheetWebhookUrl || '').trim();
+    if (!webhookUrl) {
+      setWebhookCheckBanner({
+        ok: false,
+        message: 'Tempel URL Web App Google Apps Script (https://script.google.com/macros/s/.../exec) terlebih dahulu.',
+      });
+      return;
+    }
+    setIsTestingWebhook(true);
+    setWebhookCheckBanner(null);
+    try {
+      const result = await testGoogleSheetWebhook(webhookUrl);
+      setWebhookCheckBanner(result);
+    } catch {
+      setWebhookCheckBanner({ ok: false, message: 'Gagal menghubungi Web App Google Apps Script.' });
+    } finally {
+      setIsTestingWebhook(false);
+    }
+  };
+
+  const handleCopyAppsScript = () => {
+    navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_TEMPLATE);
+    setCopiedAppsScript(true);
+    setTimeout(() => setCopiedAppsScript(false), 3000);
   };
 
   const handleInlineImageUrl = async (index: number, rawUrl: string) => {
@@ -856,7 +912,40 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                               </>
                             )}
                           </button>
+                          <button
+                            type="button"
+                            disabled={isCheckingFormReady}
+                            onClick={handleCheckFormReady}
+                            className="flex items-center justify-center space-x-1.5 bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/40 disabled:opacity-60 text-emerald-200 font-semibold px-3.5 py-2.5 rounded-xl text-xs transition-all whitespace-nowrap"
+                          >
+                            {isCheckingFormReady ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Mengecek...</span>
+                              </>
+                            ) : (
+                              <>
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                <span>Cek Kesiapan Kirim</span>
+                              </>
+                            )}
+                          </button>
                         </div>
+
+                        {formReadyBanner && (
+                          <div className={`mt-2.5 text-xs p-3 rounded-xl border flex items-start gap-2 ${
+                            formReadyBanner.ok
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                          }`}>
+                            {formReadyBanner.ok ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                            )}
+                            <span>{formReadyBanner.message}</span>
+                          </div>
+                        )}
 
                         {fetchError && (
                           <div className="mt-3 bg-red-500/10 border border-red-500/30 text-red-300 text-xs p-3.5 rounded-xl flex items-start gap-2.5">
@@ -950,6 +1039,102 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                             )}
                             <span>{sheetCheckBanner.message}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Direct Google Sheets Web App (Apps Script) — 100% Anti-Gagal */}
+                      <div className="bg-emerald-950/20 border border-emerald-500/30 rounded-2xl p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <label className="block text-xs font-bold text-emerald-300 uppercase">
+                              URL Web App Google Apps Script — Simpan Langsung ke Google Sheets (Direkomendasikan / Anti-Gagal)
+                            </label>
+                            <p className="text-[11px] text-slate-400 mt-0.5">
+                              Menyimpan Nama, Nomor Ujian, Kelas, Nilai, Jumlah Benar, Pelanggaran Tab, &amp; Jawaban langsung ke Google Sheets dari Aplikasi maupun Blogspot — tetap masuk walaupun waktu habis atau Google Form memblokir kiriman.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowAppsScriptCode(v => !v)}
+                            className="flex items-center gap-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/30 px-3 py-1.5 rounded-lg whitespace-nowrap"
+                          >
+                            <Code className="w-3.5 h-3.5" />
+                            <span>{showAppsScriptCode ? 'Sembunyikan Kode Script' : 'Cara Setup & Kode Apps Script'}</span>
+                          </button>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-2.5">
+                          <input
+                            type="text"
+                            value={currentExam.googleSheetWebhookUrl || ''}
+                            onChange={e => {
+                              const nextVal = e.target.value;
+                              setWebhookCheckBanner(null);
+                              const updated = { ...currentExam, googleSheetWebhookUrl: nextVal };
+                              setCurrentExam(updated);
+                              setExams(prev => prev.map(ex => (ex.id === updated.id ? updated : ex)));
+                            }}
+                            placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                            className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
+                          />
+                          <button
+                            type="button"
+                            disabled={isTestingWebhook}
+                            onClick={handleTestWebhook}
+                            className="flex items-center justify-center space-x-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 font-semibold px-4 py-2.5 rounded-xl text-xs transition-all whitespace-nowrap"
+                          >
+                            {isTestingWebhook ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                                <span>Menguji...</span>
+                              </>
+                            ) : (
+                              <>
+                                <ShieldCheck className="w-4 h-4" />
+                                <span>Tes Apps Script</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        {webhookCheckBanner && (
+                          <div className={`text-xs p-3 rounded-xl border flex items-start gap-2 ${
+                            webhookCheckBanner.ok
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                              : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                          }`}>
+                            {webhookCheckBanner.ok ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                            )}
+                            <span>{webhookCheckBanner.message}</span>
+                          </div>
+                        )}
+
+                        {showAppsScriptCode && (
+                          <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <ol className="text-[11px] text-slate-300 list-decimal list-inside space-y-0.5">
+                                <li>Buka Google Sheets hasil ujian Anda → klik menu <b>Ekstensi → Apps Script</b>.</li>
+                                <li>Hapus isi lama, tempel kode di bawah, lalu klik <b>Simpan</b>.</li>
+                                <li>Klik <b>Terapkan (Deploy) → Deployment baru → Jenis: Aplikasi Web</b>.</li>
+                                <li>Atur <b>Jalankan sebagai: Saya</b> dan <b>Yang memiliki akses: Siapa saja (Anyone)</b> → klik Terapkan.</li>
+                                <li>Salin URL Aplikasi Web (berakhiran <code>/exec</code>) lalu tempel ke kolom di atas.</li>
+                              </ol>
+                              <button
+                                type="button"
+                                onClick={handleCopyAppsScript}
+                                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-3 py-1.5 rounded-lg text-xs self-start"
+                              >
+                                {copiedAppsScript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                                <span>{copiedAppsScript ? 'Tersalin!' : 'Salin Kode Apps Script'}</span>
+                              </button>
+                            </div>
+                            <pre className="text-[11px] font-mono text-emerald-200/90 bg-slate-900 border border-slate-800 rounded-lg p-3 overflow-x-auto max-h-56">
+                              {GOOGLE_APPS_SCRIPT_TEMPLATE}
+                            </pre>
                           </div>
                         )}
                       </div>

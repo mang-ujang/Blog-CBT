@@ -66,6 +66,7 @@ export interface Exam {
   googleFormUrl: string;
   googleFormEditUrl?: string;
   googleSheetUrl: string;
+  googleSheetWebhookUrl?: string;
   formActionUrl?: string;
   formFbzx?: string;
   collectsEmail?: boolean;
@@ -101,4 +102,6 @@ export interface StudentSubmission {
   answers: Record<string, AnswerValue>;
   googleFormSubmitted?: boolean;
   googleFormSubmitMessage?: string;
+  googleSheetSubmitted?: boolean;
+  googleSheetSubmitMessage?: string;
 }
